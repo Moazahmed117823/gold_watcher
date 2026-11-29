@@ -1,10 +1,10 @@
 {
-  "updated_utc": "2026-11-28 03:05:40",
+  "updated_utc": "2026-11-29 01:52:23",
   "weights": {
-    "technical": 0.542,
-    "consensus": 0.304,
-    "news": 0.106,
-    "fx_mr": 0.048
+    "technical": 0.538,
+    "consensus": 0.251,
+    "news": 0.154,
+    "fx_mr": 0.057
   },
   "knobs": {
     "ladder_confirm": 2.0,
@@ -14,5 +14,5 @@
     "up_threshold": 62.0,
     "down_threshold": 35.0
   },
-  "last_change_reason": "Overall accuracy 56% with 887 graded calls; recent 60‑row agreement shows technical 44%, consensus 47%, news 36%, fx_mr 15%. Recent direction hits 100% but overall low. Reducing fx_mr weight and boosting technical weight should align with agreement."
+  "last_change_reason": "Recent 60‑row agreement: technical 73%, consensus 45%, news 60%, fx 37%. Current weights over‑emphasize consensus (30%) and under‑weight news (11%) and fx (5%)."
 }
