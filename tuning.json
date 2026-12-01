@@ -1,10 +1,10 @@
 {
-  "updated_utc": "2026-11-30 02:27:23",
+  "updated_utc": "2026-12-01 09:44:08",
   "weights": {
-    "technical": 0.57,
-    "consensus": 0.191,
-    "news": 0.185,
-    "fx_mr": 0.054
+    "technical": 0.483,
+    "consensus": 0.257,
+    "news": 0.205,
+    "fx_mr": 0.055
   },
   "knobs": {
     "ladder_confirm": 2.0,
@@ -14,5 +14,5 @@
     "up_threshold": 62.0,
     "down_threshold": 35.0
   },
-  "last_change_reason": "Recent 60‑row agreement: tech 73%, news 60%, cons 45%, fx 37%. Current weights: tech 0.538, news 0.154, cons 0.251, fx 0.057. Direction hits 21% in last 29 rows, overall 59%."
+  "last_change_reason": "Recent 60‑row agreement: technical 20%, consensus 35%, news 18%, fx 40%. Overall accuracy 54% and recent 30‑row hits 40% show the model over‑weights technical and under‑weights consensus, news and fx. Adjusting weights to match agreement should lift direction hits."
 }
