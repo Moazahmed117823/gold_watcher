@@ -1,10 +1,10 @@
 {
-  "updated_utc": "2026-12-02 16:34:55",
+  "updated_utc": "2026-12-03 20:52:14",
   "weights": {
-    "technical": 0.383,
+    "technical": 0.283,
     "consensus": 0.257,
     "news": 0.205,
-    "fx_mr": 0.155
+    "fx_mr": 0.255
   },
   "knobs": {
     "ladder_confirm": 2.0,
@@ -14,5 +14,5 @@
     "up_threshold": 62.0,
     "down_threshold": 35.0
   },
-  "last_change_reason": "Recent 60‑row agreement: technical 21%, consensus 48%, news 32%, fx 68%. Current weights over‑emphasize technical (48%) and under‑weight fx (5%)."
+  "last_change_reason": "Recent 60‑row agreement: tech 20%, cons 48%, news 32%, fx 68%. Current weights over‑emphasize tech (38%) and under‑weight fx (15%)."
 }
