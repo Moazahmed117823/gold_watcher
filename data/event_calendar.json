@@ -1,0 +1,33 @@
+{
+  "version": "13.0",
+  "notes": "Scheduled tier-1 central bank and US macro releases that drive XAU/USD and USD/EGP regimes. Times in UTC.",
+  "sessions_utc": {
+    "shanghai_sge": {"start": 1, "end": 7, "label_en": "Shanghai / Asia", "label_ar": "جلسة شنغهاي / آسيا"},
+    "cairo_open": {"start": 8, "end": 10, "label_en": "Cairo Sagha Open", "label_ar": "افتتاح الصاغة بالقاهرة"},
+    "london_ny_overlap": {"start": 12, "end": 16, "label_en": "London-NY Overlap", "label_ar": "تداخل لندن ونيويورك"},
+    "cairo_closed": {"start": 23, "end": 7, "label_en": "Cairo Overnight Closed", "label_ar": "إغلاق الصاغة الليلي"}
+  },
+  "events": [
+    {"utc": "2026-12-09 19:00:00", "kind": "FOMC", "tier": 1, "name_en": "US Fed FOMC Rate Decision", "name_ar": "قرار الفائدة للفيدرالي الأمريكي"},
+    {"utc": "2026-12-10 13:30:00", "kind": "US_CPI", "tier": 1, "name_en": "US CPI Inflation Release", "name_ar": "بيانات التضخم الأمريكية (CPI)"},
+    {"utc": "2026-12-17 16:00:00", "kind": "CBE_MPC", "tier": 1, "name_en": "Central Bank of Egypt MPC Rate Decision", "name_ar": "اجتماع لجنة السياسة النقدية بالبنك المركزي المصري"},
+    {"utc": "2027-01-08 13:30:00", "kind": "US_NFP", "tier": 1, "name_en": "US Non-Farm Payrolls (NFP)", "name_ar": "بيانات الوظائف الأمريكية (NFP)"},
+    {"utc": "2027-01-13 13:30:00", "kind": "US_CPI", "tier": 1, "name_en": "US CPI Inflation Release", "name_ar": "بيانات التضخم الأمريكية (CPI)"},
+    {"utc": "2027-01-27 19:00:00", "kind": "FOMC", "tier": 1, "name_en": "US Fed FOMC Rate Decision", "name_ar": "قرار الفائدة للفيدرالي الأمريكي"},
+    {"utc": "2027-02-05 13:30:00", "kind": "US_NFP", "tier": 1, "name_en": "US Non-Farm Payrolls (NFP)", "name_ar": "بيانات الوظائف الأمريكية (NFP)"},
+    {"utc": "2027-02-11 16:00:00", "kind": "CBE_MPC", "tier": 1, "name_en": "Central Bank of Egypt MPC (Provisional)", "name_ar": "اجتماع البنك المركزي المصري (مبدئي)"},
+    {"utc": "2027-03-17 18:00:00", "kind": "FOMC", "tier": 1, "name_en": "US Fed FOMC Rate Decision", "name_ar": "قرار الفائدة للفيدرالي الأمريكي"},
+    {"utc": "2027-04-01 16:00:00", "kind": "CBE_MPC", "tier": 1, "name_en": "Central Bank of Egypt MPC (Provisional)", "name_ar": "اجتماع البنك المركزي المصري (مبدئي)"},
+    {"utc": "2027-04-28 18:00:00", "kind": "FOMC", "tier": 1, "name_en": "US Fed FOMC Rate Decision", "name_ar": "قرار الفائدة للفيدرالي الأمريكي"},
+    {"utc": "2027-05-20 16:00:00", "kind": "CBE_MPC", "tier": 1, "name_en": "Central Bank of Egypt MPC (Provisional)", "name_ar": "اجتماع البنك المركزي المصري (مبدئي)"},
+    {"utc": "2027-06-09 18:00:00", "kind": "FOMC", "tier": 1, "name_en": "US Fed FOMC Rate Decision", "name_ar": "قرار الفائدة للفيدرالي الأمريكي"},
+    {"utc": "2027-07-08 16:00:00", "kind": "CBE_MPC", "tier": 1, "name_en": "Central Bank of Egypt MPC (Provisional)", "name_ar": "اجتماع البنك المركزي المصري (مبدئي)"},
+    {"utc": "2027-07-28 18:00:00", "kind": "FOMC", "tier": 1, "name_en": "US Fed FOMC Rate Decision", "name_ar": "قرار الفائدة للفيدرالي الأمريكي"},
+    {"utc": "2027-08-19 16:00:00", "kind": "CBE_MPC", "tier": 1, "name_en": "Central Bank of Egypt MPC (Provisional)", "name_ar": "اجتماع البنك المركزي المصري (مبدئي)"},
+    {"utc": "2027-09-15 18:00:00", "kind": "FOMC", "tier": 1, "name_en": "US Fed FOMC Rate Decision", "name_ar": "قرار الفائدة للفيدرالي الأمريكي"},
+    {"utc": "2027-09-23 16:00:00", "kind": "CBE_MPC", "tier": 1, "name_en": "Central Bank of Egypt MPC (Provisional)", "name_ar": "اجتماع البنك المركزي المصري (مبدئي)"},
+    {"utc": "2027-10-28 16:00:00", "kind": "CBE_MPC", "tier": 1, "name_en": "Central Bank of Egypt MPC (Provisional)", "name_ar": "اجتماع البنك المركزي المصري (مبدئي)"},
+    {"utc": "2027-11-17 19:00:00", "kind": "FOMC", "tier": 1, "name_en": "US Fed FOMC Rate Decision", "name_ar": "قرار الفائدة للفيدرالي الأمريكي"},
+    {"utc": "2027-12-16 16:00:00", "kind": "CBE_MPC", "tier": 1, "name_en": "Central Bank of Egypt MPC (Provisional)", "name_ar": "اجتماع البنك المركزي المصري (مبدئي)"}
+  ]
+}

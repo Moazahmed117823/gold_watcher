@@ -79,7 +79,8 @@ TUNING_LOG_PATH = os.path.join(DATA_DIR, "tuning_log.csv")
 
 TUNING_LOG_HEADER = ["date_utc", "n_graded", "before", "after",
                      "changes", "analysis"]
-GROUPS = ("technical", "consensus", "news", "fx_mr")
+GROUPS = ("oz_mom24", "technical", "consensus", "fx_mr",
+          "gap_mr", "macro_xasset", "news")
 ACC_WINDOW = 30
 MOVE_DEAD = 0.10       # |24h move %| below this = flat -> excluded
 SCORE_DEAD = 0.05      # |group score| below this = neutral -> excluded
@@ -88,15 +89,25 @@ SCORE_DEAD = 0.05      # |group score| below this = neutral -> excluded
 W_MIN, W_MAX = 0.10, 0.60
 # Per-group weight bounds: fx_mr is a newer, thinner signal - it may sit
 # lower (0.05) but must not dominate (0.35). Groups not listed use W_MIN/W_MAX.
-GROUP_BOUNDS = {"technical": (0.10, 0.60), "consensus": (0.10, 0.60),
-                "news": (0.10, 0.60), "fx_mr": (0.05, 0.35)}
-W_MAX_MOVE = 0.10      # max weight change per group per day
+GROUP_BOUNDS = {
+    "oz_mom24": (0.15, 0.45),
+    "technical": (0.12, 0.40),
+    "consensus": (0.08, 0.30),
+    "fx_mr": (0.05, 0.30),
+    "gap_mr": (0.04, 0.25),
+    "macro_xasset": (0.05, 0.25),
+    "news": (0.03, 0.15),
+}
+W_MAX_MOVE = 0.02      # v13: max weight drift per group per calibration (prevents whiplash)
 KNOB_RANGES = {"ladder_confirm": (0.0, 6.0), "milestone_pct": (0.3, 1.0)}
 THRESH_RANGES = {"up_threshold": (55.0, 70.0), "down_threshold": (30.0, 45.0)}
 MAX_CHANGES = 3
 MIN_GRADED_FOR_CHANGES = 15
-DEFAULT_WEIGHTS = {"technical": 0.45, "consensus": 0.25, "news": 0.10,
-                   "fx_mr": 0.20}
+MIN_INDEPENDENT_DAYS = 30
+DEFAULT_WEIGHTS = {
+    "oz_mom24": 0.25, "technical": 0.22, "consensus": 0.15,
+    "fx_mr": 0.15, "gap_mr": 0.08, "macro_xasset": 0.10, "news": 0.05,
+}
 DEFAULT_KNOBS = {"ladder_confirm": 2.0, "milestone_pct": 0.5}
 DEFAULT_THRESHOLDS = {"up_threshold": 62, "down_threshold": 35}
 
@@ -105,7 +116,8 @@ ALLOW_CODE_PATCH = os.environ.get("ALLOW_CODE_PATCH", "1") not in (
     "0", "false", "no")
 PATCH_FILES = frozenset({
     "predictor.py", "technical.py", "consensus.py", "news_reader.py",
-    "scraper.py", "real_prices.py", "llm.py"})
+    "scraper.py", "real_prices.py", "llm.py", "macro_feeds.py",
+    "regime_engine.py", "long_run_forecaster.py"})
 PATCH_MAX_BLOCKS = 3       # find/replace blocks per night
 PATCH_MAX_BLOCK_LINES = 60 # max lines of find OR replace per block
 PATCH_MAX_ROUNDS = 2       # inspection rounds before the final patch
@@ -459,6 +471,74 @@ def _renorm(w):
 
 def _clamp(v, lo, hi):
     return max(lo, min(hi, v))
+
+
+
+def calibrate_weights_non_overlapping(pred_path=PRED_PATH, current_weights=None,
+                                      min_days=MIN_INDEPENDENT_DAYS,
+                                      anchor_hour_utc=15, shrinkage=0.30):
+    """v13 deterministic weekly Hedge weight calibration on non-overlapping 24h rows.
+
+    Picks at most 1 graded prediction per calendar day (closest to anchor_hour_utc)
+    so effective sample size N_eff equals true independent days instead of
+    overlapping hourly rows. Caps per-group drift to +/-W_MAX_MOVE (0.02) and
+    shrinks 30% back toward DEFAULT_WEIGHTS.
+    """
+    cur = dict(current_weights or DEFAULT_WEIGHTS)
+    rows = [r for r in _read_csv(pred_path) if r.get("graded_at_utc")]
+    # Group by UTC date and pick the row closest to anchor_hour_utc
+    by_day = {}
+    for r in rows:
+        ts = _parse_ts(r.get("timestamp_utc"))
+        if ts is None:
+            continue
+        day = ts.strftime("%Y-%m-%d")
+        dist = abs(ts.hour - anchor_hour_utc)
+        if day not in by_day or dist < by_day[day][0]:
+            by_day[day] = (dist, r)
+    indep = [v[1] for _, v in sorted(by_day.items())]
+    if len(indep) < min_days:
+        return cur, [], f"only {len(indep)} independent days (< {min_days}) -> no weight shift"
+
+    # Compute exponentially-weighted directional accuracy per group
+    eta = 0.35
+    updated = dict(cur)
+    applied = []
+    for g in GROUPS:
+        w_sum, hit_sum, n = 0.0, 0.0, 0
+        for idx, r in enumerate(indep):
+            try:
+                s = float(r.get(g, ""))
+                p0, p1 = float(r["price_21k"]), float(r["price_24h_later"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if not p0:
+                continue
+            mv = (p1 - p0) / p0 * 100.0
+            if abs(mv) <= MOVE_DEAD or abs(s) < SCORE_DEAD:
+                continue
+            decay = 0.96 ** (len(indep) - 1 - idx)
+            w_sum += decay
+            hit_sum += decay if ((mv > 0) == (s > 0)) else 0.0
+            n += 1
+        if n < 10 or w_sum <= 0:
+            continue
+        acc = hit_sum / w_sum  # in [0, 1]
+        # Multiplicative Hedge step centered at 0.50, then shrink toward prior
+        raw_w = cur.get(g, DEFAULT_WEIGHTS[g]) * (1.0 + eta * (acc - 0.50))
+        shrunk = (1.0 - shrinkage) * raw_w + shrinkage * DEFAULT_WEIGHTS[g]
+        lo, hi = GROUP_BOUNDS.get(g, (W_MIN, W_MAX))
+        bounded = _clamp(shrunk, lo, hi)
+        bounded = _clamp(bounded, cur[g] - W_MAX_MOVE, cur[g] + W_MAX_MOVE)
+        if abs(bounded - cur[g]) >= 0.002:
+            applied.append({"type": "weight", "group": g,
+                            "from": round(cur[g], 3), "to": round(bounded, 3)})
+        updated[g] = bounded
+
+    updated = _renorm(updated)
+    for a in applied:
+        a["to"] = updated[a["group"]]
+    return updated, applied, f"calibrated on {len(indep)} independent days"
 
 
 # --------------------------------------------------------------------------- #

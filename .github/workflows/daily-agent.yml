@@ -20,6 +20,10 @@ on:
         description: 'Optional hint of the suspected issue for the forced review'
         required: false
         default: ''
+      run_long_run:
+        description: 'Also run and send the long-run scenario outlook'
+        type: boolean
+        default: false
 
 permissions:
   contents: write         # needed to commit tuning.json / grading updates
@@ -45,11 +49,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # The AI agent reads the data digest, decides what to change to
-      # improve accuracy (weights / knobs / thresholds, all clamped by
-      # daily_agent.py), applies it to tuning.json and reports on
-      # Telegram in English + Arabic. Degrades to a report-only digest
-      # if the LLM key is missing.
+      # Daily review + weekly non-overlapping Hedge calibration (Sundays)
       - name: AI daily review
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -62,6 +62,19 @@ jobs:
           FORCE_WHY: ${{ github.event.inputs.force_why }}
         run: python daily_agent.py
 
+      # Weekly Sunday long-run macro scenario forecast (or manual trigger)
+      - name: Weekly long-run scenario outlook
+        if: github.event.inputs.run_long_run == 'true' || startsWith(github.event.schedule, '0 21')
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "${{ github.event.inputs.run_long_run }}" = "true" ] || [ "$(date -u +%u)" = "7" ]; then
+            python long_run_forecaster.py --send || echo "::warning::long_run_forecaster skipped"
+          else
+            echo "Not Sunday - skipping weekly long-run scenario forecast."
+          fi
+
       - name: Commit review results
         run: |
           git config user.name  "github-actions[bot]"
@@ -69,7 +82,7 @@ jobs:
           ok=0
           for i in 1 2 3; do
             git pull --rebase --autostash origin main >/dev/null 2>&1 || true
-            git add -A   # tuning, logs, grading, AI code patches (if any)
+            git add -A   # tuning, logs, grading, scenarios, AI code patches (if any)
             if git diff --cached --quiet; then
               echo "Nothing to commit."
               ok=1

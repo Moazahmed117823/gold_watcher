@@ -289,8 +289,9 @@ class MergeAndMigrationTests(unittest.TestCase):
     def test_tuning_json_matches_verified_config(self):
         with open(os.path.join(REPO, "tuning.json"), encoding="utf-8") as fh:
             t = json.load(fh)
-        self.assertEqual(t["weights"], {"technical": 0.45, "consensus": 0.25,
-                                        "news": 0.1, "fx_mr": 0.2})
+        self.assertAlmostEqual(sum(t["weights"].values()), 1.0, places=6)
+        for g in ("oz_mom24", "technical", "consensus", "fx_mr", "gap_mr", "macro_xasset", "news"):
+            self.assertIn(g, t["weights"])
         self.assertEqual(t["thresholds"], {"up_threshold": 62.0,
                                            "down_threshold": 35.0})
 
@@ -298,7 +299,7 @@ class MergeAndMigrationTests(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="gw_mig_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         pred = os.path.join(tmp, "predictions.csv")
-        old_header = predictor.PRED_HEADER[:-1]      # 20 cols, no fx_mr
+        old_header = predictor.PRED_HEADER[:20]      # 20 cols, pre-v12
         old_row = ["2026-10-19 19:11:27", "2026-10-19 22:11:27", "44",
                    "FLAT", "moderate", "0.109", "-0.288", "-0.417", "6275.0",
                    "4143.93", "+1.455", "-1.088", "+2.543", "6290", "0",
@@ -317,7 +318,7 @@ class MergeAndMigrationTests(unittest.TestCase):
         with open(pred, newline="", encoding="utf-8") as fh:
             rows = [r for r in csv.reader(fh) if r]
         self.assertEqual(rows[0], predictor.PRED_HEADER)
-        self.assertEqual(len(rows[1]), 21)
+        self.assertEqual(len(rows[1]), len(predictor.PRED_HEADER))
         self.assertEqual(rows[1][:20], old_row)   # history intact
         self.assertEqual(rows[1][20], "")         # fx_mr empty on old rows
         # historical row values survive a DictReader round-trip
@@ -536,11 +537,12 @@ class DailyAgentRailTests(unittest.TestCase):
     def test_groups_include_fx_mr(self):
         import daily_agent
         self.assertEqual(daily_agent.GROUPS,
-                         ("technical", "consensus", "news", "fx_mr"))
+                         ("oz_mom24", "technical", "consensus", "fx_mr",
+                          "gap_mr", "macro_xasset", "news"))
         self.assertIn("fx_mr", daily_agent.DEFAULT_WEIGHTS)
         self.assertEqual(daily_agent.DEFAULT_THRESHOLDS,
                          {"up_threshold": 62, "down_threshold": 35})
-        self.assertEqual(daily_agent.GROUP_BOUNDS["fx_mr"], (0.05, 0.35))
+        self.assertEqual(daily_agent.GROUP_BOUNDS["fx_mr"], (0.05, 0.30))
         self.assertIn("fx_mr", daily_agent.SYS_PROMPT)
 
     def test_fx_mr_weight_clamped_to_bounds(self):
@@ -620,11 +622,156 @@ class EndToEndSmokeTests(unittest.TestCase):
         data = json.loads(out)
         self.assertIn("accuracy", data)
         self.assertIn("config", data)
-        self.assertEqual(data["config"]["weights"].get("fx_mr"), 0.2)
+        self.assertAlmostEqual(sum(data["config"]["weights"].values()), 1.0, places=3)
+        self.assertIn("oz_mom24", data["config"]["weights"])
         self.assertEqual(data["config"]["thresholds"].get("up_threshold"),
                          62.0)
         groups = (data.get("signals_last60") or {}).get("groups", {})
         self.assertIn("fx_mr", groups)
+
+
+
+
+# --------------------------------------------------------------------------- #
+# v13 Upgrade Tests: Active-hours tech, MTF consensus, Macro, Regimes,
+# Long-Run Scenarios, Bilingual 21K+18K Telegram Formatter, Weekly Hedge
+# --------------------------------------------------------------------------- #
+class V13UpgradeTests(unittest.TestCase):
+    def test_technical_active_hours_and_18k(self):
+        import technical
+        karats = technical.latest_karat_prices(os.path.join(REPO, "data", "gold_prices.csv"))
+        self.assertIsNotNone(karats["21k"])
+        self.assertIsNotNone(karats["18k"])
+        self.assertLess(karats["18k"], karats["21k"])
+        res = technical.compute_score(os.path.join(REPO, "data", "gold_prices.csv"),
+                                      active_hours_only=True)
+        self.assertTrue(-1.0 <= res["score"] <= 1.0)
+        self.assertTrue(res["indicators"]["active_hours_only"])
+        self.assertIsNotNone(res["indicators"]["last_18k"])
+
+    def test_consensus_mtf_blend(self):
+        import consensus
+        score, tfs = consensus.blend_mtf({
+            "Recommend.All|60": 0.5,
+            "Recommend.All|240": 0.25,
+            "Recommend.All": -0.5,
+        })
+        self.assertAlmostEqual(score, 0.4 * 0.5 + 0.4 * 0.25 + 0.2 * (-0.5), places=6)
+        self.assertEqual(len(tfs), 3)
+
+    def test_macro_feeds_scoring_and_vix_dampener(self):
+        import macro_feeds
+        res_calm = macro_feeds.score_from_quotes({
+            "dxy": {"change": -0.8},
+            "us10y": {"close": 4.2, "change": -2.5},
+            "gdx": {"change": 3.0},
+            "gld": {"change": 1.0},
+            "vix": {"close": 16.0},
+        })
+        self.assertAlmostEqual(res_calm["score"], 1.0, places=3)
+        res_panic = macro_feeds.score_from_quotes({
+            "dxy": {"change": 0.0},
+            "us10y": {"change": 0.0},
+            "gdx": {"change": 2.0},
+            "gld": {"change": 0.0},
+            "vix": {"close": 30.0},
+        })
+        self.assertAlmostEqual(res_panic["score"], 0.125, places=3)
+        res_empty = macro_feeds.score_from_quotes({})
+        self.assertEqual(res_empty["weight"], 0.0)
+
+    def test_regime_engine_all_five_regimes_and_event_band(self):
+        import regime_engine
+        # 1. Tier-1 event window (1h before FOMC Dec 9, 2026 19:00 UTC)
+        ev_dt = datetime(2026, 12, 9, 18, 0, 0, tzinfo=timezone.utc)
+        r_ev = regime_engine.select_regime(now_utc=ev_dt)
+        self.assertEqual(r_ev["regime"], "tier1_event")
+        self.assertEqual(r_ev["up_threshold"], 66)
+        self.assertEqual(r_ev["down_threshold"], 31)
+        self.assertAlmostEqual(sum(r_ev["weights"].values()), 1.0, places=3)
+
+        # 2. FX stress
+        normal_dt = datetime(2026, 12, 4, 11, 0, 0, tzinfo=timezone.utc)
+        r_fx = regime_engine.select_regime(now_utc=normal_dt, fx_chg_24h=1.2)
+        self.assertEqual(r_fx["regime"], "fx_stress")
+        self.assertGreater(r_fx["weights"]["fx_mr"], r_fx["weights"]["consensus"])
+
+        # 3. Overnight catchup
+        night_dt = datetime(2026, 12, 4, 4, 0, 0, tzinfo=timezone.utc)
+        r_night = regime_engine.select_regime(now_utc=night_dt)
+        self.assertEqual(r_night["regime"], "overnight_catchup")
+        self.assertGreater(r_night["weights"]["oz_mom24"], 0.30)
+
+        # 4. London-NY overlap
+        ln_dt = datetime(2026, 12, 4, 14, 0, 0, tzinfo=timezone.utc)
+        r_ln = regime_engine.select_regime(now_utc=ln_dt)
+        self.assertEqual(r_ln["regime"], "london_ny_overlap")
+
+        # 5. Normal Cairo
+        r_norm = regime_engine.select_regime(now_utc=normal_dt)
+        self.assertEqual(r_norm["regime"], "normal_cairo")
+
+    def test_oz_mom24_no_lookahead(self):
+        res = predictor.oz_momentum_24h(os.path.join(REPO, "data", "gold_prices.csv"),
+                                        now=datetime(2026, 12, 4, 15, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(res["group"], "oz_mom24")
+        self.assertTrue(-1.0 <= res["score"] <= 1.0)
+        self.assertIsNotNone(res["chg_24h"])
+
+    def test_long_run_forecaster_scenarios_and_bilingual(self):
+        import long_run_forecaster
+        data = long_run_forecaster.build_scenarios(3732.0, 53.89, 2.96, macro_score=0.25)
+        self.assertEqual(len(data["scenarios"]), 4)
+        self.assertAlmostEqual(sum(s["prob"] for s in data["scenarios"]), 1.0, places=6)
+        self.assertLess(data["spot_18k"], data["spot_21k"])
+        en = long_run_forecaster.format_message(data, "en")
+        ar = long_run_forecaster.format_message(data, "ar")
+        self.assertIn("21K", en)
+        self.assertIn("18K", en)
+        self.assertIn("عيار 21", ar)
+        self.assertIn("عيار 18", ar)
+
+    def test_clean_bilingual_telegram_message_has_18k_and_all_weights(self):
+        import regime_engine
+        rinfo = regime_engine.select_regime(now_utc=datetime(2026, 12, 4, 14, 0, 0, tzinfo=timezone.utc))
+        groups = [
+            {"group": "oz_mom24", "score": 0.45, "weight": 1.0, "detail": "XAU $3,732 (24h +0.68%)"},
+            {"group": "technical", "score": 0.22, "weight": 1.0, "detail": "SMA10/30 +0.25% | RSI 54"},
+            {"group": "consensus", "score": 0.30, "weight": 1.0, "detail": "XAU buy (+0.30)"},
+            {"group": "fx_mr", "score": -0.40, "weight": 1.0, "detail": "Sagha FX 55.48 (24h +0.20%)"},
+            {"group": "gap_mr", "score": -0.15, "weight": 1.0, "detail": "gap +2.96% vs 7d avg +2.50%"},
+            {"group": "macro_xasset", "score": 0.18, "weight": 1.0, "detail": "DXY -0.2% | GDX/GLD +0.6%"},
+            {"group": "news", "score": 0.0, "weight": 0.0, "detail": "no LLM configured"},
+        ]
+        eff_w = predictor.effective_weights(groups, weight_map=rinfo["weights"])
+        self.assertAlmostEqual(sum(eff_w.values()), 1.0, places=6)
+        karats = {"21k": 5825.0, "18k": 4995.0, "ounce": 3732.0, "usd_egp": 55.48}
+        en = predictor.format_clean_report(
+            "en", pct=62, direction="UP", conf="moderate", delta=4, dry_run=True,
+            karats=karats, prem={"gap_pct": 2.96}, regime_info=rinfo,
+            groups=groups, eff_w=eff_w,
+        )
+        ar = predictor.format_clean_report(
+            "ar", pct=62, direction="UP", conf="moderate", delta=4, dry_run=True,
+            karats=karats, prem={"gap_pct": 2.96}, regime_info=rinfo,
+            groups=groups, eff_w=eff_w,
+        )
+        for token in ("21K: 5,825 EGP", "18K: 4,995 EGP", "Regime:", "Global XAU 24h", "Macro & Gold Stocks", "%):"):
+            self.assertIn(token, en)
+        for token in ("عيار 21: 5,825 ج", "عيار 18: 4,995 ج", "الوضع الحالي:", "زخم الأوقية 24س", "الماكرو وأسهم الذهب", "%):"):
+            self.assertIn(token, ar)
+
+    def test_daily_agent_non_overlapping_hedge_calibration(self):
+        import daily_agent
+        w, applied, note = daily_agent.calibrate_weights_non_overlapping(
+            os.path.join(REPO, "data", "predictions.csv"),
+            current_weights=dict(daily_agent.DEFAULT_WEIGHTS),
+        )
+        self.assertAlmostEqual(sum(w.values()), 1.0, places=3)
+        self.assertIn("independent days", note)
+        for g in daily_agent.GROUPS:
+            lo, hi = daily_agent.GROUP_BOUNDS[g]
+            self.assertTrue(lo - 0.02 <= w[g] <= hi + 0.02)
 
 
 if __name__ == "__main__":

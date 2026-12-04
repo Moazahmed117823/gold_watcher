@@ -1,10 +1,15 @@
 {
-  "updated_utc": "2026-12-04 10:30:55",
+  "updated_utc": "2026-12-04 15:30:00",
+  "version": "13.0",
+  "calibration_mode": "weekly_non_overlapping_hedge",
   "weights": {
-    "technical": 0.184,
-    "consensus": 0.258,
-    "news": 0.206,
-    "fx_mr": 0.352
+    "oz_mom24": 0.25,
+    "technical": 0.22,
+    "consensus": 0.15,
+    "fx_mr": 0.15,
+    "gap_mr": 0.08,
+    "macro_xasset": 0.10,
+    "news": 0.05
   },
   "knobs": {
     "ladder_confirm": 2.0,
@@ -14,5 +19,5 @@
     "up_threshold": 62.0,
     "down_threshold": 35.0
   },
-  "last_change_reason": "Recent 60‑row agreement: tech 51%, cons 59%, news 52%, fx 83%. Current weights over‑emphasize technical (28%) and under‑weight fx (26%)."
+  "last_change_reason": "v13 upgrade: decomposed 7-group baseline (oz_mom24, active-hours technical, MTF consensus, fx_mr, gap_mr, macro_xasset, capped news) with deterministic 5-regime switching and weekly non-overlapping Hedge calibration."
 }

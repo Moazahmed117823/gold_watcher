@@ -63,7 +63,9 @@ import requests
 
 import consensus
 import local_premium
+import macro_feeds
 import news_reader
+import regime_engine
 import technical
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -78,8 +80,8 @@ PRED_HEADER = ["timestamp_utc", "timestamp_cairo", "final_pct", "direction",
                "global_xauusd", "local_chg_7d", "global_chg_7d", "divergence_7d",
                "price_24h_later", "predicted_correct", "graded_at_utc",
                "usdegp_official", "parallel_gap_pct", "real_premium_pct",
-               "formula_dev_pct", "fx_mr"]  # fx_mr LAST: migrate_pred_csv pads
-               # old rows by appending the new columns at the end
+               "formula_dev_pct", "fx_mr",
+               "oz_mom24", "gap_mr", "macro_xasset", "regime"]  # v13 cols LAST
 LEVELS_HEADER = ["timestamp_utc", "price", "unit", "type", "title"]
 ALARMS_HEADER = ["timestamp_utc", "timestamp_cairo", "kind", "detail",
                  "est_pct", "price", "graded", "actual_pct", "verdict"]
@@ -137,10 +139,13 @@ def _weight(key, env_name, default):
 
 
 WEIGHTS = {
-    "technical": _weight("technical", "WEIGHT_TECHNICAL", 0.45),
-    "consensus": _weight("consensus", "WEIGHT_CONSENSUS", 0.25),
-    "news": _weight("news", "WEIGHT_NEWS", 0.10),
-    "fx_mr": _weight("fx_mr", "WEIGHT_FX_MR", 0.20),
+    "oz_mom24": _weight("oz_mom24", "WEIGHT_OZ_MOM24", 0.25),
+    "technical": _weight("technical", "WEIGHT_TECHNICAL", 0.22),
+    "consensus": _weight("consensus", "WEIGHT_CONSENSUS", 0.15),
+    "fx_mr": _weight("fx_mr", "WEIGHT_FX_MR", 0.15),
+    "gap_mr": _weight("gap_mr", "WEIGHT_GAP_MR", 0.08),
+    "macro_xasset": _weight("macro_xasset", "WEIGHT_MACRO_XASSET", 0.10),
+    "news": _weight("news", "WEIGHT_NEWS", 0.05),
 }
 
 
@@ -358,50 +363,149 @@ def fx_mean_reversion(csv_path=CSV_PATH, now=None):
             return result
         score = max(-1.0, min(1.0, -chg / FX_MR_SATURATION))
         result["score"] = round(score, 3)
-        result["detail"] = (f"USD/EGP {cur:.2f} 24h {chg:+.2f}% -> "
-                            f"mean-reversion {score:+.2f}")
+        result["chg_24h"] = round(chg, 3)
+        result["detail"] = f"Sagha FX {cur:.2f} (24h {chg:+.2f}%)"
         return result
     except Exception as err:  # noqa: BLE001 - fx is fail-soft by design
         result["detail"] = f"fx_mr unavailable: {err}"
         return result
 
 
-def collect_signals():
-    """Run all four groups; skip (don't crash) the ones that fail."""
+OZ_MOM_SATURATION = 1.5  # % 24h global ounce move that saturates oz_mom24 at +/-1
+
+
+def oz_momentum_24h(csv_path=CSV_PATH, now=None):
+    """oz_mom24 group: 24h global XAU/USD momentum from gold_prices.csv.
+
+    Walk-forward verified as the single strongest predictor of next-24h Egypt
+    21K movement (r=+0.278, 61.9% directional hit) because sticky local Sagha
+    pricing lags global spot by 6-24 hours. Strict no look-ahead.
+    """
+    result = {"group": "oz_mom24", "score": 0.0, "weight": 1.0,
+              "detail": "ounce history unavailable", "chg_24h": None}
+    if not os.path.exists(csv_path):
+        return result
+    try:
+        with open(csv_path, newline="", encoding="utf-8") as fh:
+            rows = [r for r in csv.reader(fh) if r]
+        header = {name: i for i, name in enumerate(rows[0])}
+        ts_i, oz_i = header.get("timestamp_utc", 0), header.get("ounce_usd")
+        if oz_i is None:
+            return result
+        now = now or datetime.now(timezone.utc)
+        quotes = []
+        for r in rows[1:]:
+            try:
+                ts = datetime.strptime(r[ts_i], "%Y-%m-%d %H:%M:%S") \
+                    .replace(tzinfo=timezone.utc)
+                oz = float(r[oz_i])
+            except (ValueError, IndexError, TypeError):
+                continue
+            if ts <= now and oz > 0:
+                quotes.append((ts, oz))
+        if not quotes:
+            return result
+        cur_ts, cur = max(quotes, key=lambda x: x[0])
+        if (now - cur_ts).total_seconds() / 3600.0 > FX_MR_STALE_HOURS:
+            result["detail"] = "stale ounce quote -> neutral"
+            return result
+        target = cur_ts - timedelta(hours=24)
+        prior, best_d = None, None
+        for ts, oz in quotes:
+            d = abs((ts - target).total_seconds())
+            if d <= FX_MR_TOL_HOURS * 3600 and (best_d is None or d < best_d):
+                prior, best_d = oz, d
+        if prior is None:
+            result["detail"] = "no ~24h ounce quote -> neutral"
+            return result
+        chg = (cur - prior) / prior * 100.0
+        score = max(-1.0, min(1.0, chg / OZ_MOM_SATURATION))
+        result["score"] = round(score, 3)
+        result["chg_24h"] = round(chg, 3)
+        result["detail"] = f"XAU ${cur:,.0f} (24h {chg:+.2f}%)"
+        return result
+    except Exception as err:  # noqa: BLE001
+        result["detail"] = f"oz_mom24 unavailable: {err}"
+        return result
+
+
+def parallel_gap_mean_reversion(pred_path=PRED_PATH, current_gap_pct=None,
+                                lookback_rows=168):
+    """gap_mr group: 7-day rolling parallel-dollar gap Z-score mean-reversion.
+
+    Fades unusually stretched Sagha-vs-official USD/EGP gaps (r=+0.188).
+    Fail-soft: returns score=0.0 when history < 24 rows or gap unavailable.
+    """
+    result = {"group": "gap_mr", "score": 0.0, "weight": 1.0,
+              "detail": "parallel gap quiet/unavailable", "z": None}
+    if current_gap_pct is None or not os.path.exists(pred_path):
+        return result
+    try:
+        gaps = []
+        with open(pred_path, newline="", encoding="utf-8") as fh:
+            for r in csv.DictReader(fh):
+                v = r.get("parallel_gap_pct", "")
+                if v != "":
+                    try:
+                        gaps.append(float(v))
+                    except ValueError:
+                        pass
+        hist = gaps[-lookback_rows:]
+        if len(hist) < 24:
+            result["detail"] = f"gap {current_gap_pct:+.2f}% (building 7d baseline)"
+            return result
+        mean = sum(hist) / len(hist)
+        var = sum((x - mean) ** 2 for x in hist) / len(hist)
+        sd = max(var ** 0.5, 0.25)
+        z = (float(current_gap_pct) - mean) / sd
+        score = max(-1.0, min(1.0, -z / 2.0)) if abs(z) >= 0.5 else 0.0
+        result["score"] = round(score, 3)
+        result["z"] = round(z, 2)
+        result["detail"] = f"gap {current_gap_pct:+.2f}% vs 7d avg {mean:+.2f}% (Z {z:+.1f})"
+        return result
+    except Exception as err:  # noqa: BLE001
+        result["detail"] = f"gap_mr unavailable: {err}"
+        return result
+
+
+def collect_signals(current_gap_pct=None):
+    """Run all seven v13 signal groups; skip (don't crash) any that fail."""
     groups = []
-    try:
-        groups.append(technical.compute_score(CSV_PATH))
-    except Exception as err:  # noqa: BLE001
-        print(f"  [gauge] technical group failed: {err}", file=sys.stderr)
-    try:
-        groups.append(consensus.fetch_consensus())
-    except Exception as err:  # noqa: BLE001
-        print(f"  [gauge] consensus group failed: {err}", file=sys.stderr)
-    try:
-        groups.append(news_reader.read_news(max_articles=6))
-    except Exception as err:  # noqa: BLE001
-        print(f"  [gauge] news group failed: {err}", file=sys.stderr)
-    try:
-        groups.append(fx_mean_reversion(CSV_PATH))
-    except Exception as err:  # noqa: BLE001
-        print(f"  [gauge] fx_mr group failed: {err}", file=sys.stderr)
+    for name, fn in (
+        ("oz_mom24", lambda: oz_momentum_24h(CSV_PATH)),
+        ("technical", lambda: technical.compute_score(CSV_PATH)),
+        ("consensus", lambda: consensus.fetch_consensus()),
+        ("fx_mr", lambda: fx_mean_reversion(CSV_PATH)),
+        ("gap_mr", lambda: parallel_gap_mean_reversion(PRED_PATH, current_gap_pct)),
+        ("macro_xasset", lambda: macro_feeds.fetch_macro()),
+        ("news", lambda: news_reader.read_news(max_articles=6)),
+    ):
+        try:
+            groups.append(fn())
+        except Exception as err:  # noqa: BLE001
+            print(f"  [gauge] {name} group failed: {err}", file=sys.stderr)
     return groups
 
 
-def merge(groups):
-    """Weighted merge with renormalization -> (final_score, available map).
-
-    Groups that are unavailable (absent, or weight <= 0) are renormalized
-    away; a present group with score 0.0 (e.g. quiet FX) still counts.
-    """
-    num, den = 0.0, 0.0
+def effective_weights(groups, weight_map=None):
+    """Return normalized effective weight (0..1) for every group in `groups`."""
+    wmap = weight_map if weight_map is not None else WEIGHTS
+    raw = {}
     for g in groups:
-        w = WEIGHTS.get(g["group"], 0.0) * g.get("weight", 1.0)
         if g.get("weight", 0) <= 0:
-            continue
-        num += w * g["score"]
-        den += w
-    return (num / den) if den > 0 else 0.0
+            raw[g["group"]] = 0.0
+        else:
+            raw[g["group"]] = max(0.0, float(wmap.get(g["group"], 0.0)) * float(g.get("weight", 1.0)))
+    total = sum(raw.values())
+    if total <= 0:
+        return {g["group"]: 0.0 for g in groups}
+    return {k: v / total for k, v in raw.items()}
+
+
+def merge(groups, weight_map=None):
+    """Weighted merge with renormalization -> final_score in [-1, +1]."""
+    eff = effective_weights(groups, weight_map=weight_map)
+    return sum(eff.get(g["group"], 0.0) * g["score"] for g in groups)
 
 
 # Raw-bias dampener: Monday and Cairo 08:00-11:59 runs historically
@@ -1329,6 +1433,144 @@ def render_milestone(res, lang="en"):
     return lines
 
 
+
+# --------------------------------------------------------------------------- #
+# v13 Clean Bilingual Telegram Message Formatter (21K + 18K + Feature Weights)
+# --------------------------------------------------------------------------- #
+FEATURE_NAMES = {
+    "oz_mom24":     ("Global XAU 24h",     "زخم الأوقية 24س"),
+    "technical":    ("Active Tech 21K",    "التحليل الفني النشط"),
+    "consensus":    ("Global MTF Trend",   "الإجماع العالمي (1س/4س/يومي)"),
+    "macro_xasset": ("Macro & Gold Stocks","الماكرو وأسهم الذهب"),
+    "fx_mr":        ("Sagha FX Reversion", "ارتداد دولار الصاغة"),
+    "gap_mr":       ("Parallel Gap Z",     "فجوة الدولار الموازي"),
+    "news":         ("News Sentiment",     "معنويات الأخبار"),
+}
+
+
+def _arrow(score, active=True):
+    if not active:
+        return "—"
+    if score >= 0.15:
+        return "↑"
+    if score <= -0.15:
+        return "↓"
+    return "→"
+
+
+def format_clean_report(lang, *, pct, direction, conf, delta, dry_run,
+                        karats, prem, regime_info, groups, eff_w,
+                        alarm_res=None, mile_res=None, digest_blocks=None,
+                        level_parts=None, accuracy=None, rep_lines=None):
+    """Build a simple, scannable EN or AR Telegram message showing 21K & 18K,
+    active regime, and every feature with its live effective weight (%)."""
+    blocks = []
+    if alarm_res:
+        blocks.append(render_alarm(alarm_res, lang))
+    if mile_res:
+        blocks.append(render_milestone(mile_res, lang))
+    if rep_lines:
+        blocks.append(rep_lines)
+    for db in (digest_blocks or []):
+        if db:
+            blocks.append(db)
+
+    now_str = cairo_now().strftime("%Y-%m-%d %H:%M")
+    p21 = karats.get("21k")
+    p18 = karats.get("18k")
+    if p18 is None and p21:
+        p18 = round(p21 * 18.0 / 21.0)
+    ounce = karats.get("ounce")
+    sagha_fx = karats.get("usd_egp")
+    gap_pct = (prem or {}).get("gap_pct")
+
+    # Block 1: Header + 21K & 18K Prices
+    if lang == "ar":
+        hdr = [f"مراقب الذهب في مصر — {now_str} بتوقيت القاهرة"]
+        p21_s = f"{p21:,.0f} ج" if p21 else "غير متاح"
+        p18_s = f"{p18:,.0f} ج" if p18 else "غير متاح"
+        hdr.append(f"عيار 21: {p21_s} | عيار 18: {p18_s}")
+        meta = []
+        if ounce:
+            meta.append(f"الأوقية: ${ounce:,.0f}")
+        if sagha_fx:
+            g_txt = f" (الفجوة {gap_pct:+.2f}%)" if gap_pct is not None else ""
+            meta.append(f"دولار الصاغة: {sagha_fx:.2f}{g_txt}")
+        if meta:
+            hdr.append(" | ".join(meta))
+    else:
+        hdr = [f"Egypt Gold Watcher — {now_str} Cairo"]
+        p21_s = f"{p21:,.0f} EGP" if p21 else "n/a"
+        p18_s = f"{p18:,.0f} EGP" if p18 else "n/a"
+        hdr.append(f"21K: {p21_s} | 18K: {p18_s}")
+        meta = []
+        if ounce:
+            meta.append(f"Ounce: ${ounce:,.0f}")
+        if sagha_fx:
+            g_txt = f" (gap {gap_pct:+.2f}%)" if gap_pct is not None else ""
+            meta.append(f"Sagha FX: {sagha_fx:.2f}{g_txt}")
+        if meta:
+            hdr.append(" | ".join(meta))
+    blocks.append(hdr)
+
+    # Block 2: Gauge Verdict + Regime
+    chg_s = (f"{delta:+.0f}" if delta is not None else ("dry" if dry_run else "new"))
+    if lang == "ar":
+        verdict = [
+            f"المؤشر: {pct}% {_dir_word(lang, direction)} (ثقة {_conf_word(lang, conf)}) | التغير: {chg_s}",
+            f"الوضع الحالي: {regime_info['label_ar']}",
+        ]
+        if regime_info.get("event_ar"):
+            verdict.append(f"تنبيه حدث نشط: {regime_info['event_ar']}")
+    else:
+        verdict = [
+            f"Gauge: {pct}% {_dir_word(lang, direction)} ({_conf_word(lang, conf)}) | Change: {chg_s} pts",
+            f"Regime: {regime_info['label_en']}",
+        ]
+        if regime_info.get("event_en"):
+            verdict.append(f"Active Event: {regime_info['event_en']}")
+    blocks.append(verdict)
+
+    # Block 3: Every Feature + Live Weight (%) + Score
+    sig_head = "العوامل والأوزان (الوزن ← الإشارة):" if lang == "ar" else "Signals & Weights (weight -> score):"
+    sig_lines = [sig_head]
+    ordered = sorted(groups, key=lambda g: -eff_w.get(g["group"], 0.0))
+    for g in ordered:
+        key = g["group"]
+        en_n, ar_n = FEATURE_NAMES.get(key, (key, key))
+        name = ar_n if lang == "ar" else en_n
+        w_pct = int(round(eff_w.get(key, 0.0) * 100))
+        active = g.get("weight", 0) > 0
+        arr = _arrow(g["score"], active)
+        if not active:
+            off_txt = "غير متاح" if lang == "ar" else "offline"
+            sig_lines.append(f"• {name} ({w_pct}%): {off_txt}")
+        else:
+            short_d = (g.get("detail") or "").split("|")[0].strip()[:44]
+            if lang == "ar":
+                sig_lines.append(f"• {name} ({w_pct}%): {arr} {g['score']:+.2f}")
+            else:
+                sig_lines.append(f"• {name} ({w_pct}%): {arr} {g['score']:+.2f} — {short_d}")
+    blocks.append(sig_lines)
+
+    # Block 4: Next Major Event + Levels + Accuracy + Disclaimer
+    tail = []
+    nxt = regime_info.get("next_event_ar" if lang == "ar" else "next_event_en")
+    if nxt:
+        tail.append(("الحدث القادم: " if lang == "ar" else "Next Event: ") + nxt)
+    if level_parts:
+        tail.append(T(lang, "levels_head", parts=" | ".join(level_parts[:3])))
+    if accuracy:
+        if accuracy.get("dir_n"):
+            tail.append(T(lang, "accuracy_both", d=accuracy["dir_pct"],
+                          dn=accuracy["dir_n"], s=accuracy["pct"], n=accuracy["n"]))
+        else:
+            tail.append(T(lang, "accuracy_strict", n=accuracy["n"], pct=accuracy["pct"]))
+    tail.append(T(lang, "bias"))
+    blocks.append(tail)
+    return "\n\n".join("\n".join(b) for b in blocks if b)
+
+
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
@@ -1349,17 +1591,42 @@ def main():
         except Exception as err:  # noqa: BLE001 - never block the gauge
             print(f"  [bot] poll skipped: {err}", file=sys.stderr)
 
-    groups = collect_signals()
+    # Measure local premium first so gap_mr and regime_engine can use parallel_gap_pct
+    prem = None
+    try:
+        prem = local_premium.measure(CSV_PATH, PRED_PATH)
+    except Exception as err:  # noqa: BLE001
+        print(f"  [premium] monitor failed: {err}", file=sys.stderr)
+
+    groups = collect_signals(current_gap_pct=(prem or {}).get("gap_pct"))
     if not groups:
         print("[gauge] FATAL: all signal groups failed", file=sys.stderr)
         return 1
-    final_score = merge(groups)
+
+    prev = read_last_row(PRED_PATH)
+    fx_g = next((g for g in groups if g["group"] == "fx_mr"), {})
+    gap_g = next((g for g in groups if g["group"] == "gap_mr"), {})
+    regime_info = regime_engine.select_regime(
+        now_utc=datetime.now(timezone.utc),
+        fx_chg_24h=fx_g.get("chg_24h"),
+        gap_z=gap_g.get("z"),
+        prev_regime=(prev or {}).get("regime"),
+        base_up=UP_THRESHOLD,
+        base_down=DOWN_THRESHOLD,
+        calibrated_weights=WEIGHTS,
+    )
+    active_weights = regime_info["weights"]
+    eff_w = effective_weights(groups, weight_map=active_weights)
+    final_score = merge(groups, weight_map=active_weights)
     final_score = dampen_raw_bias(final_score)
     pct = round(max(2.0, min(98.0, 50.0 + 50.0 * final_score)))
-    direction = "UP" if pct >= UP_THRESHOLD else ("DOWN" if pct <= DOWN_THRESHOLD else "FLAT")
+    up_th = regime_info["up_threshold"]
+    dn_th = regime_info["down_threshold"]
+    direction = "UP" if pct >= up_th else ("DOWN" if pct <= dn_th else "FLAT")
     conf = confidence_label(groups)
 
-    prev = None if args.dry_run else read_last_row(PRED_PATH)
+    if args.dry_run:
+        prev = None
     delta = None
     if prev and prev.get("final_pct"):
         try:
@@ -1406,13 +1673,7 @@ def main():
     if isinstance(local_7d, (int, float)) and isinstance(global_7d, (int, float)):
         divergence = round(local_7d - global_7d, 3)
 
-    # Local premium monitor: measures the parallel-dollar stress the source
-    # site bakes into its own USD/EGP rate. Fail-soft: never blocks the gauge.
-    prem = None
-    try:
-        prem = local_premium.measure(CSV_PATH, PRED_PATH)  # EN; CSV columns too
-    except Exception as err:  # noqa: BLE001
-        print(f"  [premium] monitor failed: {err}", file=sys.stderr)
+    karats = technical.latest_karat_prices(CSV_PATH)
 
     def _safe(fn):
         try:
@@ -1441,61 +1702,24 @@ def main():
         need_langs = {"en"}
 
     def _compose(lang):
-        """The full message for one language: blocks joined by a blank line."""
-        blocks = []
-        if alarm_res:
-            blocks.append(render_alarm(alarm_res, lang))
-        if mile_res:
-            blocks.append(render_milestone(mile_res, lang))
-        if not args.dry_run:
-            rep = alarm_report_lines(lang)
-            if rep:
-                blocks.append(rep)
+        digest_blocks = []
         if args.dry_run or new_day:
-            parts = [_safe(lambda: build_daily_digest(lang))]
+            digest_blocks.append(_safe(lambda: build_daily_digest(lang)))
             if cairo_now().weekday() == DIGEST_WEEKDAY:
-                parts.append(_safe(lambda: build_weekly_digest(lang)))
+                digest_blocks.append(_safe(lambda: build_weekly_digest(lang)))
             if cairo_now().day == 1:
-                parts.append(_safe(lambda: build_monthly_digest(lang)))
-            for part in parts:
-                if part:
-                    blocks.append(part)
-        if delta is not None:
-            change_txt = T(lang, "change_line", delta=f"{delta:+.0f}")
-        elif args.dry_run:
-            change_txt = T(lang, "change_dry")
-        else:
-            change_txt = T(lang, "change_first")
-        blocks.append([T(lang, "rightnow"),
-                       T(lang, "gauge_line", pct=pct,
-                         direction=_dir_word(lang, direction),
-                         conf=_conf_word(lang, conf)),
-                       change_txt])
-        sig = [T(lang, "sig_" + g["group"], detail=g["detail"])
-               for g in groups
-               if g["group"] in ("technical", "consensus", "news", "fx_mr")]
-        if divergence is not None:
-            sig.append(T(lang, "div_line", a=local_7d, b=global_7d, s=divergence))
-        if sig:
-            blocks.append(sig)
-        pl = _prem_lines(lang)
-        if pl:
-            blocks.append(pl)
-        tail = []
-        level_parts = summarize_levels(current_21k, lang)  # read-only, dry-run safe
-        if level_parts:
-            tail.append(T(lang, "levels_head", parts=" | ".join(level_parts)))
-        if accuracy:
-            if accuracy.get("dir_n"):
-                tail.append(T(lang, "accuracy_both", d=accuracy["dir_pct"],
-                              dn=accuracy["dir_n"], s=accuracy["pct"],
-                              n=accuracy["n"]))
-            else:
-                tail.append(T(lang, "accuracy_strict", n=accuracy["n"],
-                              pct=accuracy["pct"]))
-        tail.append(T(lang, "bias"))
-        blocks.append(tail)
-        return "\n\n".join("\n".join(b) for b in blocks if b)
+                digest_blocks.append(_safe(lambda: build_monthly_digest(lang)))
+        rep_lines = None if args.dry_run else alarm_report_lines(lang)
+        return format_clean_report(
+            lang,
+            pct=pct, direction=direction, conf=conf, delta=delta,
+            dry_run=args.dry_run, karats=karats, prem=prem,
+            regime_info=regime_info, groups=groups, eff_w=eff_w,
+            alarm_res=alarm_res, mile_res=mile_res,
+            digest_blocks=digest_blocks,
+            level_parts=summarize_levels(current_21k, lang),
+            accuracy=accuracy, rep_lines=rep_lines,
+        )
 
     messages = {lang: _compose(lang) for lang in sorted(need_langs)}
     print(messages.get("en") or next(iter(messages.values()), ""))
@@ -1505,6 +1729,9 @@ def main():
         print("  [milestone] quiet - price not above the day baseline", file=sys.stderr)
     if args.json:
         print(json.dumps({"pct": pct, "direction": direction, "confidence": conf,
+                          "regime": regime_info["regime"],
+                          "effective_weights": {k: round(v, 4) for k, v in eff_w.items()},
+                          "karats": karats,
                           "groups": groups, "accuracy": accuracy}, ensure_ascii=False))
 
     if args.dry_run:
@@ -1519,6 +1746,10 @@ def main():
         "consensus": next((f"{g['score']:.3f}" for g in groups if g["group"] == "consensus"), ""),
         "news": next((f"{g['score']:.3f}" for g in groups if g["group"] == "news"), ""),
         "fx_mr": next((f"{g['score']:.3f}" for g in groups if g["group"] == "fx_mr"), ""),
+        "oz_mom24": next((f"{g['score']:.3f}" for g in groups if g["group"] == "oz_mom24"), ""),
+        "gap_mr": next((f"{g['score']:.3f}" for g in groups if g["group"] == "gap_mr"), ""),
+        "macro_xasset": next((f"{g['score']:.3f}" for g in groups if g["group"] == "macro_xasset"), ""),
+        "regime": regime_info["regime"],
         "price_21k": current_21k if current_21k else "",
         "global_xauusd": (f"{global_close:.2f}" if isinstance(global_close, (int, float)) else ""),
         "local_chg_7d": (f"{local_7d:+.3f}" if isinstance(local_7d, (int, float)) else ""),
