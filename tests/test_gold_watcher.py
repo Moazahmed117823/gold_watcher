@@ -774,5 +774,87 @@ class V13UpgradeTests(unittest.TestCase):
             self.assertTrue(lo - 0.02 <= w[g] <= hi + 0.02)
 
 
+
+
+class V13_1WeightGovernanceTests(unittest.TestCase):
+    def test_llm_weight_changes_blocked_when_disallowed(self):
+        import daily_agent
+        weights = dict(daily_agent.DEFAULT_WEIGHTS)
+        decisions = {
+            "changes": [
+                {"type": "weight", "group": "fx_mr", "value": 0.25},
+                {"type": "knob", "name": "ladder_confirm", "value": 3.0},
+            ]
+        }
+        new_w, new_k, _t, applied, notes = daily_agent.validate_changes(
+            decisions,
+            {"accuracy": {"total_graded": 100}},
+            dict(weights),
+            dict(daily_agent.DEFAULT_KNOBS),
+            dict(daily_agent.DEFAULT_THRESHOLDS),
+            allow_llm_weights=False,
+        )
+        self.assertAlmostEqual(new_w["fx_mr"], weights["fx_mr"], places=4)
+        self.assertFalse(any(a.get("type") == "weight" for a in applied))
+        self.assertTrue(any(a.get("type") == "knob" for a in applied))
+        self.assertEqual(new_k["ladder_confirm"], 3.0)
+        self.assertTrue(any("weekly non-overlapping calibrator" in n for n in notes))
+
+    def test_regime_engine_protected_from_llm_code_patch(self):
+        import daily_agent
+        self.assertNotIn("regime_engine.py", daily_agent.PATCH_FILES)
+        self.assertNotIn("long_run_forecaster.py", daily_agent.PATCH_FILES)
+
+    def test_apply_tuning_preserves_version_and_calibration_mode(self):
+        import daily_agent
+        tmp = tempfile.mkdtemp(prefix="gw_t131_")
+        orig_tp = daily_agent.TUNING_PATH
+        orig_tl = daily_agent.TUNING_LOG_PATH
+        try:
+            daily_agent.TUNING_PATH = os.path.join(tmp, "tuning.json")
+            daily_agent.TUNING_LOG_PATH = os.path.join(tmp, "tuning_log.csv")
+            with open(daily_agent.TUNING_PATH, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "version": "13.1",
+                    "calibration_mode": "weekly_non_overlapping_hedge",
+                    "weights": dict(daily_agent.DEFAULT_WEIGHTS),
+                    "knobs": dict(daily_agent.DEFAULT_KNOBS),
+                    "thresholds": dict(daily_agent.DEFAULT_THRESHOLDS),
+                }, fh)
+            daily_agent.apply_tuning(
+                dict(daily_agent.DEFAULT_WEIGHTS),
+                dict(daily_agent.DEFAULT_KNOBS),
+                dict(daily_agent.DEFAULT_THRESHOLDS),
+                [{"type": "knob", "name": "ladder_confirm", "from": 2.0, "to": 2.5}],
+                {"analysis_en": "test"},
+                {"accuracy": {"total_graded": 50}},
+                [],
+            )
+            with open(daily_agent.TUNING_PATH, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertEqual(saved.get("version"), "13.1")
+            self.assertEqual(saved.get("calibration_mode"), "weekly_non_overlapping_hedge")
+        finally:
+            daily_agent.TUNING_PATH = orig_tp
+            daily_agent.TUNING_LOG_PATH = orig_tl
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_macro_feeds_yahoo_fallback_parser(self):
+        import macro_feeds
+        sample = {
+            "chart": {
+                "result": [{
+                    "meta": {"regularMarketPrice": 100.0, "chartPreviousClose": 101.0},
+                    "indicators": {"quote": [{"close": [102.0, 101.5, 101.2, 101.0, 100.0]}]},
+                }]
+            }
+        }
+        parsed = macro_feeds.parse_yahoo_chart(sample)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["source"], "yahoo")
+        self.assertAlmostEqual(parsed["close"], 100.0, places=3)
+        self.assertLess(parsed["change"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

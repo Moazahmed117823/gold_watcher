@@ -116,8 +116,7 @@ ALLOW_CODE_PATCH = os.environ.get("ALLOW_CODE_PATCH", "1") not in (
     "0", "false", "no")
 PATCH_FILES = frozenset({
     "predictor.py", "technical.py", "consensus.py", "news_reader.py",
-    "scraper.py", "real_prices.py", "llm.py", "macro_feeds.py",
-    "regime_engine.py", "long_run_forecaster.py"})
+    "scraper.py", "real_prices.py", "llm.py"})
 PATCH_MAX_BLOCKS = 3       # find/replace blocks per night
 PATCH_MAX_BLOCK_LINES = 60 # max lines of find OR replace per block
 PATCH_MAX_ROUNDS = 2       # inspection rounds before the final patch
@@ -142,10 +141,11 @@ SYS_PROMPT = (
     "found, what you changed and why (or why nothing changed).\n"
     "\n"
     "WHAT YOU MAY CHANGE (the runner clamps everything):\n"
-    '- {"type": "weight", "group": "technical|consensus|news|fx_mr", '
-    '"value": x} - each group has its own bounds: technical/consensus/news '
-    "in [0.10..0.60], fx_mr in [0.05..0.35]; renormalized to sum 1.0; max "
-    "move 0.10 per group per day.\n"
+    "- DO NOT propose 'weight' changes: global signal weights across the 7 "
+    "groups (oz_mom24, technical, consensus, fx_mr, gap_mr, macro_xasset, "
+    "news) are calibrated deterministically once per week (Sundays) on "
+    "non-overlapping days (+/-0.02 max drift) and shifted intraday by "
+    "regime_engine.py. Any LLM weight proposal is ignored by the runner.\n"
     '- {"type": "knob", "name": "ladder_confirm", "value": x} in [0..6] - '
     "anti-twitch confirm points: raise if alarms keep missing, lower only "
     "if alarms earn trust.\n"
@@ -163,16 +163,15 @@ SYS_PROMPT = (
     "- Direction accuracy on UP/DOWN calls matters most; FLAT quality "
     "second; strict includes the landing window, so treat it as the harsh "
     "lens.\n"
-    "- The technical group reads LOCAL 21K EGP prices and carries the "
-    "parallel-dollar signal; the fx_mr group reads the site's own USD/EGP "
-    "24h change (negative after an EGP spike = mean-reversion; neutral 0 "
-    "when FX is quiet). A 2026-11 walk-forward set the baseline 45/25/10/20 "
-    "(technical/consensus/news/fx_mr) with a 62/35 FLAT band. A sudden drop "
-    "in technical agreement can mean a market REGIME change, not a bad "
-    "signal - prefer slow moves and say so in the report.\n"
-    "- fx_mr agreement is regime-sensitive (it was a coin flip over the "
-    "full log but 68% in the recent window); judge it on the recent 60 "
-    "graded rows, not the all-time number.\n"
+    "- v13 decomposes prediction into 7 signals: oz_mom24 (global XAU "
+    "24h momentum), technical (active-hours local 21K EGP), consensus "
+    "(TradingView MTF), fx_mr (Sagha USD/EGP 24h mean-reversion), gap_mr "
+    "(local fair-value premium z-score), macro_xasset (DXY/US10Y/GDX/GLD), "
+    "and news (capped). regime_engine.py shifts weights dynamically across "
+    "normal / fx_stress / event_window / illiquid_gap regimes.\n"
+    "- Focus your daily changes only on knobs (ladder_confirm, milestone_pct) "
+    "and FLAT thresholds (up_threshold, down_threshold) when clearly backed "
+    "by accuracy/alarm data.\n"
     "- Do not flip-flop: check tuning_history; undo yesterday's move only "
     "with fresh evidence.\n"
     "\n"
@@ -684,7 +683,7 @@ def call_agent(digest, retries=2):
 # --------------------------------------------------------------------------- #
 # Rails: validate + clamp the agent's decisions, then apply
 # --------------------------------------------------------------------------- #
-def validate_changes(decisions, digest, weights, knobs, thresholds):
+def validate_changes(decisions, digest, weights, knobs, thresholds, allow_llm_weights=True):
     """Returns (new_weights, new_knobs, new_thresholds, applied, dropped_notes)."""
     applied, notes = [], []
     n_graded = 0
@@ -703,6 +702,9 @@ def validate_changes(decisions, digest, weights, knobs, thresholds):
         try:
             if ctype == "weight":
                 g = str(c.get("group", "")).strip().lower()
+                if not allow_llm_weights:
+                    notes.append(f"dropped LLM weight change for {g!r}: weights are owned by weekly non-overlapping calibrator")
+                    continue
                 if g not in GROUPS:
                     notes.append(f"dropped weight change: unknown group {g!r}")
                     continue
@@ -762,8 +764,17 @@ def apply_tuning(new_weights, new_knobs, new_thresholds, applied, decisions,
     old_weights, old_knobs, old_thresholds = _load_tuning()
     analysis_en = str(decisions.get("analysis_en", "")).strip() \
         if isinstance(decisions, dict) else ""
+    existing_meta = {}
+    if os.path.exists(TUNING_PATH):
+        try:
+            with open(TUNING_PATH, encoding="utf-8") as fh:
+                existing_meta = json.load(fh)
+        except (OSError, ValueError):
+            existing_meta = {}
     payload = {
         "updated_utc": now_utc_str(),
+        "version": existing_meta.get("version", "13.1"),
+        "calibration_mode": existing_meta.get("calibration_mode", "weekly_non_overlapping_hedge"),
         "weights": new_weights,
         "knobs": new_knobs,
         "thresholds": new_thresholds,
@@ -1218,6 +1229,8 @@ def main():
                     help="print the digest JSON and exit (no agent, no send)")
     ap.add_argument("--no-llm", action="store_true",
                     help="skip the agent; send the template digest report")
+    ap.add_argument("--calibrate", action="store_true",
+                    help="force weekly non-overlapping weight calibration now")
     args = ap.parse_args()
 
     print(f"[daily-agent] start {now_utc_str()} UTC")
@@ -1249,17 +1262,37 @@ def main():
             traceback.print_exc()
 
     applied, notes = [], []
-    if decisions:
-        try:
-            weights, knobs, thresholds = _load_tuning()
-            new_w, new_k, new_t, applied, notes = validate_changes(
-                decisions, digest, weights, knobs, thresholds)
-            if applied:
-                apply_tuning(new_w, new_k, new_t, applied, decisions,
-                             digest, notes)
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
-            applied, notes = [], ["apply step error - nothing changed"]
+    try:
+        weights, knobs, thresholds = _load_tuning()
+        new_w, new_k, new_t = dict(weights), dict(knobs), dict(thresholds)
+
+        # 1a) Weekly deterministic non-overlapping weight calibration (Sundays UTC or --calibrate)
+        is_sunday = (datetime.now(timezone.utc).weekday() == 6)
+        if args.calibrate or is_sunday:
+            cal_w, cal_applied, cal_note = calibrate_weights_non_overlapping(
+                PRED_PATH, current_weights=new_w)
+            print(f"  [calibrate] {cal_note}")
+            if cal_applied:
+                new_w = cal_w
+                applied.extend(cal_applied)
+                notes.append(f"weekly calibration: {cal_note}")
+            elif args.calibrate:
+                notes.append(f"weekly calibration skipped: {cal_note}")
+
+        # 1b) LLM knob & threshold proposals only (weights are owned by weekly calibrator)
+        if decisions:
+            _, new_k, new_t, llm_applied, llm_notes = validate_changes(
+                decisions, digest, dict(new_w), new_k, new_t,
+                allow_llm_weights=False)
+            applied.extend(llm_applied)
+            notes.extend(llm_notes)
+
+        if applied:
+            apply_tuning(new_w, new_k, new_t, applied, decisions or {},
+                         digest, notes)
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        applied, notes = [], ["apply step error - nothing changed"]
 
     # 1b) optional code-patch phase (only if the agent requested it)
     patch_res = None
