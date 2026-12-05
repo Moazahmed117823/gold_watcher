@@ -1,5 +1,5 @@
 {
-  "updated_utc": "2026-12-04 15:30:00",
+  "updated_utc": "2026-12-05 02:46:25",
   "version": "13.1",
   "calibration_mode": "weekly_non_overlapping_hedge",
   "weights": {
@@ -12,12 +12,12 @@
     "news": 0.05
   },
   "knobs": {
-    "ladder_confirm": 2.0,
+    "ladder_confirm": 3.0,
     "milestone_pct": 0.5
   },
   "thresholds": {
-    "up_threshold": 62.0,
-    "down_threshold": 35.0
+    "up_threshold": 62,
+    "down_threshold": 35
   },
-  "last_change_reason": "v13 upgrade: decomposed 7-group baseline (oz_mom24, active-hours technical, MTF consensus, fx_mr, gap_mr, macro_xasset, capped news) with deterministic 5-regime switching and weekly non-overlapping Hedge calibration."
+  "last_change_reason": "Accuracy 55% with 1054 graded. FX_MR agreement 82% but weight 0.15; Technical agreement 55% but weight 0.22. Alarm hit rate 42% suggests over‑twitch. Increasing FX_MR weight and tightening ladder confirm should improve direction hits and reduce false alarms."
 }
