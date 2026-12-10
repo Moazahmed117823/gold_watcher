@@ -3609,3 +3609,6 @@ timestamp_utc,price,unit,type,title
 2026-12-10 06:01:13,3788.27,USD/ounce,support,"Gold prices mixed as Fed signals further rate hikes, investo"
 2026-12-10 06:01:13,3810.8,USD/ounce,resistance,"Gold prices mixed as Fed signals further rate hikes, investo"
 2026-12-10 06:01:13,3825.0,USD/ounce,resistance,"Gold prices mixed as Fed signals further rate hikes, investo"
+2026-12-10 07:01:16,3788.27,USD/ounce,support,"Gold prices mixed as Fed signals further rate hikes, investo"
+2026-12-10 07:01:16,3810.8,USD/ounce,target,"Gold prices mixed as Fed signals further rate hikes, investo"
+2026-12-10 07:01:16,3825.0,USD/ounce,resistance,"Gold prices mixed as Fed signals further rate hikes, investo"
