@@ -1,5 +1,5 @@
 {
-  "updated_utc": "2026-12-06 02:03:54",
+  "updated_utc": "2026-12-10 09:12:40",
   "version": "13.1",
   "calibration_mode": "weekly_non_overlapping_hedge",
   "weights": {
@@ -12,12 +12,12 @@
     "news": 0.051
   },
   "knobs": {
-    "ladder_confirm": 3.0,
+    "ladder_confirm": 4.0,
     "milestone_pct": 0.5
   },
   "thresholds": {
-    "up_threshold": 62.0,
+    "up_threshold": 63,
     "down_threshold": 35.0
   },
-  "last_change_reason": "Accuracy 55% with 1078 graded; alarm hit 43/99 (43%). Recent 60‑row agreement shows FX_MR 82% but weight 0.15; Technical 55% weight 0.22. Ladder_confirm already at 3, thresholds unchanged. No clear evidence that a small tweak will improve direction hits or reduce false alarms."
+  "last_change_reason": "Accuracy 55% with 1181 graded, alarm hit 42%. Technical & consensus agree >90% but FX_MR only 16% agreement. Ladder_confirm 3 may be too low, causing many false alarms. Raising it to 4 and tightening up_threshold to 63 should reduce false ups and improve direction hits."
 }
