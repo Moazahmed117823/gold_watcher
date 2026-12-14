@@ -1,5 +1,5 @@
 {
-  "updated_utc": "2026-12-13 08:59:12",
+  "updated_utc": "2026-12-14 09:21:41",
   "version": "13.1",
   "calibration_mode": "weekly_non_overlapping_hedge",
   "weights": {
@@ -12,12 +12,12 @@
     "news": 0.051
   },
   "knobs": {
-    "ladder_confirm": 5.0,
+    "ladder_confirm": 6.0,
     "milestone_pct": 0.5
   },
   "thresholds": {
-    "up_threshold": 65,
+    "up_threshold": 65.0,
     "down_threshold": 35.0
   },
-  "last_change_reason": "Overall 55% accuracy, direction 59%. Alarm hit 42% suggests over‑twitch. Ladder_confirm is 5, up_threshold 64. Recent FX_MR agreement 28% but weight 0.15, yet ladder_confirm likely too low for current volatility."
+  "last_change_reason": "Accuracy 55% (1276 graded). Alarm hit 37% (43/115) indicates over‑twitch. Ladder_confirm at 5 is low relative to current volatility; raising it to 6 should cut false alarms and improve direction hits."
 }
