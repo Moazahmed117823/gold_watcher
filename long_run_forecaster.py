@@ -36,6 +36,7 @@ import technical
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CSV_PATH = os.path.join(BASE_DIR, "data", "gold_prices.csv")
+PRED_PATH = os.path.join(BASE_DIR, "data", "predictions.csv")
 SCENARIOS_PATH = os.path.join(BASE_DIR, "data", "scenarios_history.csv")
 GRAMS_PER_OUNCE = 31.1034768
 
@@ -206,11 +207,41 @@ def _log_run(data, path=SCENARIOS_PATH):
         w.writerow([row.get(c, "") for c in SCENARIOS_HEADER])
 
 
+def _last_logged_official_fx(pred_path=None):
+    """Latest official USD/EGP logged in predictions.csv, or None.
+
+    Offline fallback for --offline runs: the daily agent logs the official
+    rate it saw into every predictions.csv row, so yesterday's value is a
+    good offline stand-in for today's official FX. Never touches network.
+    """
+    pred_path = pred_path or os.path.join(
+        os.path.dirname(CSV_PATH), "predictions.csv")
+    try:
+        with open(pred_path, newline="", encoding="utf-8") as fh:
+            rows = [r for r in csv.DictReader(fh)
+                    if (r.get("usdegp_official") or "").strip()]
+        if not rows:
+            return None
+        return float(rows[-1]["usdegp_official"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
 def run_forecast(csv_path=CSV_PATH, fetch_live_macro=True):
     karats = technical.latest_karat_prices(csv_path)
     spot_xau = karats.get("ounce") or 3700.0
     sagha_fx = karats.get("usd_egp") or 55.0
-    off_fx = local_premium.official_usdegp() or sagha_fx
+    off_fx = None
+    if fetch_live_macro:
+        # live pass only: --offline must make ZERO http calls
+        off_fx = local_premium.official_usdegp()
+    if off_fx is None:
+        # offline (or live fetch failed): derive the official rate from the
+        # last logged prediction row, falling back to the Sagha rate itself
+        # (gap 0) so the scenario math still has a sane base.
+        off_fx = (_last_logged_official_fx(
+            os.path.join(os.path.dirname(csv_path), "predictions.csv"))
+            or sagha_fx)
     gap_pct = (sagha_fx / off_fx - 1.0) * 100.0 if off_fx else 0.0
     macro_score = 0.0
     if fetch_live_macro:

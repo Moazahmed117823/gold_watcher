@@ -75,6 +75,20 @@ LEVELS_PATH = os.path.join(BASE_DIR, "data", "levels_history.csv")
 ALARMS_PATH = os.path.join(BASE_DIR, "data", "alarms.csv")
 TUNING_PATH = os.path.join(BASE_DIR, "tuning.json")   # written by daily_agent.py
 
+# Primary scraper source; 'intl-spot-estimate' rows price gold at the
+# OFFICIAL FX (~4% below the Sagha rate) and must never leak into the FX,
+# ounce or 21K series as a phantom step change.
+PRIMARY_SOURCE = getattr(technical, "PRIMARY_SOURCE", "gold-price-today.com")
+
+
+def _prefer_primary(triples):
+    """triples of (ts, value, source) -> prefer primary-source rows.
+
+    Returns the primary subset when at least 2 primary rows exist, else
+    everything (small fresh datasets still work). """
+    primary = [x for x in triples if x[2] == PRIMARY_SOURCE]
+    return primary if len(primary) >= 2 else triples
+
 PRED_HEADER = ["timestamp_utc", "timestamp_cairo", "final_pct", "direction",
                "confidence", "technical", "consensus", "news", "price_21k",
                "global_xauusd", "local_chg_7d", "global_chg_7d", "divergence_7d",
@@ -329,7 +343,8 @@ def fx_mean_reversion(csv_path=CSV_PATH, now=None):
         if fx_i is None:
             return result
         now = now or datetime.now(timezone.utc)
-        quotes = []
+        src_i = header.get("source")
+        triples = []
         for r in rows[1:]:
             try:
                 ts = datetime.strptime(r[ts_i], "%Y-%m-%d %H:%M:%S") \
@@ -337,8 +352,12 @@ def fx_mean_reversion(csv_path=CSV_PATH, now=None):
                 fx = float(r[fx_i])
             except (ValueError, IndexError, TypeError):
                 continue
+            src = r[src_i] if src_i is not None and src_i < len(r) else ""
             if ts <= now and fx > 0:
-                quotes.append((ts, fx))
+                triples.append((ts, fx, src))
+        if not triples:
+            return result
+        quotes = [(ts, fx) for ts, fx, _ in _prefer_primary(triples)]
         if not quotes:
             return result
         cur_ts, cur = max(quotes, key=lambda x: x[0])
@@ -393,7 +412,8 @@ def oz_momentum_24h(csv_path=CSV_PATH, now=None):
         if oz_i is None:
             return result
         now = now or datetime.now(timezone.utc)
-        quotes = []
+        src_i = header.get("source")
+        triples = []
         for r in rows[1:]:
             try:
                 ts = datetime.strptime(r[ts_i], "%Y-%m-%d %H:%M:%S") \
@@ -401,8 +421,12 @@ def oz_momentum_24h(csv_path=CSV_PATH, now=None):
                 oz = float(r[oz_i])
             except (ValueError, IndexError, TypeError):
                 continue
+            src = r[src_i] if src_i is not None and src_i < len(r) else ""
             if ts <= now and oz > 0:
-                quotes.append((ts, oz))
+                triples.append((ts, oz, src))
+        if not triples:
+            return result
+        quotes = [(ts, oz) for ts, oz, _ in _prefer_primary(triples)]
         if not quotes:
             return result
         cur_ts, cur = max(quotes, key=lambda x: x[0])
@@ -466,6 +490,87 @@ def parallel_gap_mean_reversion(pred_path=PRED_PATH, current_gap_pct=None,
     except Exception as err:  # noqa: BLE001
         result["detail"] = f"gap_mr unavailable: {err}"
         return result
+
+
+def _fx_chg_24h_at(now, csv_path=CSV_PATH):
+    """Raw 24h USD/EGP % change as of `now` (regime hysteresis helper).
+
+    Mirrors fx_mean_reversion()'s quote selection (latest quote <= now,
+    prior quote nearest cur_ts-24h, source-preferred) but without its
+    neutral gates, so the raw number is always available for the 2-run
+    fx_stress confirmation. None when no usable quote pair exists.
+    """
+    try:
+        with open(csv_path, newline="", encoding="utf-8") as fh:
+            rows = [r for r in csv.reader(fh) if r]
+        header = {name: i for i, name in enumerate(rows[0])}
+        ts_i, fx_i = header.get("timestamp_utc", 0), header.get("usd_egp")
+        if fx_i is None:
+            return None
+        src_i = header.get("source")
+        triples = []
+        for r in rows[1:]:
+            try:
+                ts = datetime.strptime(r[ts_i], "%Y-%m-%d %H:%M:%S") \
+                    .replace(tzinfo=timezone.utc)
+                fx = float(r[fx_i])
+            except (ValueError, IndexError, TypeError):
+                continue
+            src = r[src_i] if src_i is not None and src_i < len(r) else ""
+            if ts <= now and fx > 0:
+                triples.append((ts, fx, src))
+        quotes = [(ts, fx) for ts, fx, _ in _prefer_primary(triples)]
+        if not quotes:
+            return None
+        cur_ts, cur = max(quotes, key=lambda x: x[0])
+        target = cur_ts - timedelta(hours=24)
+        prior, best_d = None, None
+        for ts, fx in quotes:
+            d = abs((ts - target).total_seconds())
+            if d <= 2.0 * 3600 and (best_d is None or d < best_d):
+                prior, best_d = fx, d
+        if prior is None or not prior:
+            return None
+        return (cur - prior) / prior * 100.0
+    except Exception:  # noqa: BLE001 - hysteresis hint only, never fatal
+        return None
+
+
+def _gap_z_at(target, pred_path=PRED_PATH, lookback_rows=168):
+    """Parallel-gap Z-score as of the row closest to `target` time.
+
+    Reads predictions.csv gap history (strictly at-or-before `target`)
+    and scores the closest row's gap against the 7d baseline built from
+    the rows before it - mirroring parallel_gap_mean_reversion(). None
+    when the history is too thin.
+    """
+    try:
+        gaps = []
+        with open(pred_path, newline="", encoding="utf-8") as fh:
+            for r in csv.DictReader(fh):
+                ts = r.get("timestamp_utc", "")
+                v = r.get("parallel_gap_pct", "")
+                if v == "" or not ts:
+                    continue
+                try:
+                    ts_dt = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") \
+                        .replace(tzinfo=timezone.utc)
+                except ValueError:
+                    continue
+                if ts_dt <= target:
+                    gaps.append((ts_dt, float(v)))
+        if len(gaps) < 25:
+            return None
+        ts_dt, cur = gaps[-1]           # closest row at-or-before target
+        hist = [g for _, g in gaps[:-1]][-lookback_rows:]
+        if len(hist) < 24:
+            return None
+        mean = sum(hist) / len(hist)
+        var = sum((x - mean) ** 2 for x in hist) / len(hist)
+        sd = max(var ** 0.5, 0.25)
+        return (cur - mean) / sd
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def collect_signals(current_gap_pct=None):
@@ -544,21 +649,28 @@ def confidence_label(groups):
 # Grading: compare old predictions with what actually happened 24h later
 # --------------------------------------------------------------------------- #
 def _main_price_series():
-    """(timestamps, 21k sell prices) from the primary CSV, for grading."""
+    """(timestamps, 21k sell prices) from the primary CSV, for grading.
+
+    Prefers gold-price-today.com rows; an 'intl-spot-estimate' row prices
+    gold at the official FX (~4% below Sagha) and would read as a phantom
+    price drop, so it is only used when fewer than 2 primary rows exist.
+    """
     with open(CSV_PATH, newline="", encoding="utf-8") as fh:
         rows = [r for r in csv.reader(fh) if r]
     header = rows[0]
     idx = {name: i for i, name in enumerate(header)}
     ts_i, p21_i = idx.get("timestamp_utc", 0), idx.get("gold_21k_sell")
-    out = []
+    src_i = idx.get("source")
+    triples = []
     for r in rows[1:]:
         try:
             ts = datetime.strptime(r[ts_i], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
             price = float(r[p21_i])
-            out.append((ts, price))
+            src = r[src_i] if src_i is not None and src_i < len(r) else ""
+            triples.append((ts, price, src))
         except (ValueError, IndexError, TypeError):
             continue
-    return out
+    return [(t, p) for t, p, _ in _prefer_primary(triples)]
 
 
 def grade_pending():
@@ -595,15 +707,21 @@ def grade_pending():
         except (ValueError, IndexError):
             continue
         move_pct = (future - called) / called * 100.0
-        predicted_up = pct > 50.0
+        # Grade against the direction ACTUALLY LOGGED when the call was
+        # made, never against today's tuning.json thresholds (they drift
+        # via the daily agent) and never via pct > 50 (which mishandled
+        # pct == 50 and made every FLAT call a de-facto DOWN call).
+        logged_dir = ((r[col["direction"]] or "").strip().upper()
+                      if col["direction"] < len(r) else "")
+        if logged_dir not in ("UP", "DOWN", "FLAT"):
+            logged_dir = ("UP" if pct > 50.0
+                          else "DOWN" if pct < 50.0 else "FLAT")
         actual = "up" if move_pct > 0.1 else ("down" if move_pct < -0.1 else "flat")
         if actual == "flat":
-            # A FLAT call means the gauge landed inside the FLAT band; grade
-            # it by the same band the gauge used (not a hardcoded +/-8 window
-            # around 50), so 36..42 and 58..61 also grade correct on flat days.
-            correct = DOWN_THRESHOLD < pct < UP_THRESHOLD
+            correct = logged_dir == "FLAT"
         else:
-            correct = (move_pct > 0) == predicted_up
+            correct = ((logged_dir == "UP" and move_pct > 0)
+                       or (logged_dir == "DOWN" and move_pct < 0))
         r[col["price_24h_later"]] = f"{future:.0f}"
         r[col["predicted_correct"]] = "1" if correct else "0"
         r[col["graded_at_utc"]] = now_utc_str()
@@ -1123,17 +1241,22 @@ def _rung_est(side, idx):
     return LADDER_EST_PCT[idx] * (1 if side == "up" else -1)
 
 
-def _ladder_meaning(side, idx, stats, price, lang="en"):
-    """(pct, egp, source): what a ladder height has meant for 21K next day."""
+def _ladder_meaning(side, idx, stats, price):
+    """(pct, egp, src_n): what a ladder height has meant for 21K next day.
+
+    Language-neutral: src_n is the sample count when the answer is measured
+    from the own log (>= 3 runs), or None when it is the rough by-design
+    estimate. render_alarm() localizes the wording per language.
+    """
     zone = (side, idx)
     if zone in stats and stats[zone][1] >= 3:
         pct, n = stats[zone]
-        src = T(lang, "src_measured", n=n)
+        src_n = n
     else:
         pct = _rung_est(side, idx)
-        src = T(lang, "src_rough")
+        src_n = None
     egp = pct / 100.0 * price if price else None
-    return pct, egp, src
+    return pct, egp, src_n
 
 
 # --------------------------------------------------------------------------- #
@@ -1264,8 +1387,13 @@ def _nearest_price(series, target, tol_hours=6.0):
     return best[1] if best else None
 
 
-def _pace_note(pts, current_price, est_pct, lang="en"):
-    """Speed-aware line: what the last 24h actually did vs the usual pace."""
+def _pace_data(pts, current_price, est_pct):
+    """Language-neutral pace data or None.
+
+    Returns {"pct", "egp", "word", "base"} where word is a TRANSLATIONS
+    key (pace_against / pace_ahead / pace_line); render_alarm() turns it
+    into a localized line.
+    """
     if current_price is None or len(pts) < 2:
         return None
     base = _nearest_price([(t, p) for t, _, p in pts],
@@ -1279,11 +1407,21 @@ def _pace_note(pts, current_price, est_pct, lang="en"):
         word = "pace_ahead"
     else:
         word = "pace_line"
-    return T(lang, "pace", egp=f"{current_price - base:+,.0f} EGP", pct=pct,
-             word=T(lang, word))
+    return {"pct": pct, "egp": current_price - base, "word": word,
+            "base": base}
 
 
-def detect_gauge_alarm(current_gauge, current_price, persist=True):
+def _pace_note(pts, current_price, est_pct, lang="en"):
+    """Localized pace line (kept for compatibility); see _pace_data()."""
+    d = _pace_data(pts, current_price, est_pct)
+    if not d:
+        return None
+    return T(lang, "pace", egp=f"{d['egp']:+,.0f} EGP", pct=d["pct"],
+             word=T(lang, d["word"]))
+
+
+def detect_gauge_alarm(current_gauge, current_price, persist=True,
+                       up_th=None, dn_th=None):
     """Ring when the gauge reaches a rung not yet rung today (Cairo).
 
     FRESH: the CURRENT run's gauge participates directly, so the alarm
@@ -1292,8 +1430,19 @@ def detect_gauge_alarm(current_gauge, current_price, persist=True):
     LADDER_CONFIRM pts; a weaker crossing rings once the gauge has held the
     rung for two consecutive runs. 0 = every crossing rings instantly.
     Dedup lives in data/alarms.csv (survives restarts, once per rung/day).
-    Returns a dict for the renderer, or None when quiet.
+    up_th / dn_th: the ACTIVE thresholds for this run (e.g. the widened
+    tier1_event band from regime_engine); they default to the module
+    UP_THRESHOLD / DOWN_THRESHOLD so existing callers keep working. The
+    rung ladders are derived from them, so a widened FLAT band can never
+    let a FLAT-direction gauge ring an UP/DOWN alarm.
+    Returns a language-neutral dict for render_alarm(), or None when quiet.
     """
+    up_th = int(up_th) if up_th else UP_THRESHOLD
+    dn_th = int(dn_th) if dn_th else DOWN_THRESHOLD
+    if up_th < dn_th + 10:          # keep a real FLAT band (mirror module sanity)
+        up_th, dn_th = UP_THRESHOLD, DOWN_THRESHOLD
+    ladder_up = _ladder(up_th, LADDER_OFFSETS)
+    ladder_down = _ladder(dn_th, tuple(-o for o in LADDER_OFFSETS))
     col, rows = _load_pred_rows()
     pts = _ladder_points(col, rows) if rows else []
     prev_g = pts[-1][1] if pts else None
@@ -1319,8 +1468,8 @@ def detect_gauge_alarm(current_gauge, current_price, persist=True):
             return LADDER_CONFIRM <= 0 or current_gauge <= r - LADDER_CONFIRM
         return current_gauge <= r and (prev_prev_g is None or prev_prev_g > r)
 
-    new_up = [r for r in LADDER_UP if rings_up(r)]
-    new_down = [r for r in LADDER_DOWN if rings_down(r)]
+    new_up = [r for r in ladder_up if rings_up(r)]
+    new_down = [r for r in ladder_down if rings_down(r)]
     if not new_up and not new_down:
         return None
 
@@ -1328,25 +1477,34 @@ def detect_gauge_alarm(current_gauge, current_price, persist=True):
         side, rung = "up", max(new_up)
     else:
         side, rung = "down", min(new_down)
-    idx = (LADDER_UP.index(rung) if side == "up"
-           else LADDER_DOWN.index(rung))
-    est_pct, egp, src = _ladder_meaning(side, idx, _gauge_move_stats(pts),
-                                        current_price)
+    idx = (ladder_up.index(rung) if side == "up"
+           else ladder_down.index(rung))
+    est_pct, egp, src_n = _ladder_meaning(
+        side, idx, _gauge_move_stats(pts), current_price)
     for r in (new_up if new_up else new_down):
-        r_idx = (LADDER_UP.index(r) if side == "up"
-                 else LADDER_DOWN.index(r))
+        r_idx = (ladder_up.index(r) if side == "up"
+                 else ladder_down.index(r))
         _append_alarm("gauge", f"{side}:{r}", _rung_est(side, r_idx),
                       current_price, persist)
     res = {"side": side, "rung": rung, "levels": len(new_up or new_down),
-           "gauge": current_gauge, "est_pct": est_pct, "egp": egp, "src": src}
-    pace = _pace_note(pts, current_price, est_pct)
+           "gauge": current_gauge, "idx": idx, "est_pct": est_pct,
+           "egp": egp, "src_n": src_n}
+    pace = _pace_data(pts, current_price, est_pct)
     if pace:
-        res["pace"] = pace
+        res["pace_pct"] = pace["pct"]
+        res["pace_egp"] = pace["egp"]
+        res["pace_word"] = pace["word"]
     return res
 
 
 def render_alarm(res, lang="en"):
-    """Alarm dict -> message lines (localized)."""
+    """Alarm dict -> message lines (localized).
+
+    The detector stores language-neutral data only (side, idx, est_pct,
+    src_n, pace_*); any human wording is built here per language, so
+    Arabic alarms never leak the English 'rough estimate' / 'Pace check'
+    strings.
+    """
     if not res:
         return []
     levels_txt = (T(lang, "levels_new_one") if res["levels"] == 1
@@ -1354,10 +1512,16 @@ def render_alarm(res, lang="en"):
     lines = [T(lang, "ladder_up" if res["side"] == "up" else "ladder_down",
                gauge=res["gauge"], levels=levels_txt)]
     if res.get("egp") is not None:
+        src_n = res.get("src_n")
+        src = (T(lang, "src_measured", n=src_n) if src_n
+               else T(lang, "src_rough"))
         lines.append(T(lang, "meaning", egp=f"{res['egp']:+,.0f} EGP",
-                       pct=res["est_pct"], src=res["src"]))
-    if res.get("pace"):
-        lines.append(res["pace"])
+                       pct=res["est_pct"], src=src))
+    if res.get("pace_pct") is not None:
+        lines.append(T(lang, "pace",
+                       egp=f"{res.get('pace_egp', 0.0):+,.0f} EGP",
+                       pct=res["pace_pct"],
+                       word=T(lang, res.get("pace_word") or "pace_line")))
     return lines
 
 
@@ -1412,7 +1576,13 @@ def detect_milestone(current_price, persist=True):
     try:
         series = _main_price_series()
         cutoff = datetime.now(timezone.utc) - timedelta(days=7)
-        past = [p for t, p in series if t >= cutoff]
+        # scraper.py appends the current row BEFORE the predictor runs, so
+        # the newest series point IS current_price - comparing against it
+        # made current_price > max(past) impossible. Exclude the latest row
+        # (and anything logged within the last 5 minutes) from the history.
+        now = datetime.now(timezone.utc)
+        past = [p for t, p in series[:-1]
+                if t >= cutoff and (now - t).total_seconds() > 300]
         high7 = bool(past) and current_price > max(past)
     except Exception:  # noqa: BLE001 - the high note is cosmetic
         pass
@@ -1606,6 +1776,22 @@ def main():
     prev = read_last_row(PRED_PATH)
     fx_g = next((g for g in groups if g["group"] == "fx_mr"), {})
     gap_g = next((g for g in groups if g["group"] == "gap_mr"), {})
+    # 2-run fx_stress confirmation: did the PREVIOUS run itself sit in a
+    # stress-level condition (|24h FX| >= 0.6 or |gap Z| >= 1.5)?  This is
+    # the "enter" half of the hysteresis; "stay" is prev_regime == fx_stress.
+    prev_fx_stress = False
+    if prev and prev.get("timestamp_utc"):
+        try:
+            prev_ts = datetime.strptime(prev["timestamp_utc"],
+                                        "%Y-%m-%d %H:%M:%S") \
+                .replace(tzinfo=timezone.utc)
+            age_h = (datetime.now(timezone.utc) - prev_ts).total_seconds() / 3600.0
+            if age_h < 48:          # only confirm against a fresh predecessor
+                prev_fx_abs = abs(_fx_chg_24h_at(prev_ts) or 0.0)
+                prev_gz_abs = abs(_gap_z_at(prev_ts) or 0.0)
+                prev_fx_stress = prev_fx_abs >= 0.6 or prev_gz_abs >= 1.5
+        except ValueError:
+            prev_fx_stress = False
     regime_info = regime_engine.select_regime(
         now_utc=datetime.now(timezone.utc),
         fx_chg_24h=fx_g.get("chg_24h"),
@@ -1614,6 +1800,7 @@ def main():
         base_up=UP_THRESHOLD,
         base_down=DOWN_THRESHOLD,
         calibrated_weights=WEIGHTS,
+        prev_fx_stress=prev_fx_stress,
     )
     active_weights = regime_info["weights"]
     eff_w = effective_weights(groups, weight_map=active_weights)
@@ -1652,7 +1839,10 @@ def main():
 
     # ---- alarms: FRESH (current run counts) + anti-twitch + milestone ----
     try:
-        alarm_res = detect_gauge_alarm(pct, current_21k, persist=not args.dry_run)
+        alarm_res = detect_gauge_alarm(
+            pct, current_21k, persist=not args.dry_run,
+            up_th=regime_info["up_threshold"],
+            dn_th=regime_info["down_threshold"])
     except Exception as err:  # noqa: BLE001
         print(f"  [ladder] check failed: {err}", file=sys.stderr)
         alarm_res = None

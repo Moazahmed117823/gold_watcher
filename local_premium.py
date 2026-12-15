@@ -34,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 OFFICIAL_FX_URL = "https://open.er-api.com/v6/latest/USD"
+PRIMARY_SOURCE = "gold-price-today.com"   # rows preferred over estimate rows
 GRAMS_PER_OUNCE = 31.1034768
 FORMULA_BREAK_PCT = 0.5          # |dev| beyond this = site formula changed
 REAL_REPORT_MAX_AGE_DAYS = 7     # souq reports older than this are ignored
@@ -84,13 +85,30 @@ def _parse_ts(s):
 
 
 def _last_row(path):
+    """Most recent usable row as a dict, preferring PRIMARY_SOURCE rows.
+
+    An 'intl-spot-estimate' row prices gold with the official FX (~4%
+    below the Sagha rate), so a single such row must never become the
+    site reference - it would read as a phantom parallel-gap collapse.
+    Falls back to the raw last row only when fewer than 2 primary rows
+    exist.
+    """
     if not os.path.exists(path):
         return None
     with open(path, newline="", encoding="utf-8") as fh:
         rows = [r for r in csv.reader(fh) if r]
     if len(rows) < 2:
         return None
-    return dict(zip(rows[0], rows[-1], strict=False))
+    body = rows[1:]
+    si = rows[0].index("source") if "source" in rows[0] else None
+    if si is not None:
+        primary = [r for r in body
+                   if len(r) > si and r[si] == PRIMARY_SOURCE]
+        if len(primary) >= 2:
+            body = primary
+    if not body:
+        return None
+    return dict(zip(rows[0], body[-1], strict=False))
 
 
 _FX_CACHE = {"t": 0.0, "v": None}

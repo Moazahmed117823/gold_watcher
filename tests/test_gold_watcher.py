@@ -19,12 +19,34 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
 import predictor  # noqa: E402
+
+
+def _force_default_thresholds(testcase):
+    """Pin predictor's threshold/ladder globals to the shipped 62/35.
+
+    daily_agent.py legitimately retunes thresholds in tuning.json (65/35
+    today) and predictor.py reads it at import time, so any test that
+    asserts the DEFAULT 62/35 band, ladder rungs or alarm rungs must
+    isolate itself from live tuning drift or it breaks on every
+    recalibration.
+    """
+    patcher = unittest.mock.patch.multiple(
+        predictor,
+        UP_THRESHOLD=62,
+        DOWN_THRESHOLD=35,
+        LADDER_CONFIRM=2.0,     # shipped default (live tuning may carry 6.0)
+        LADDER_UP=predictor._ladder(62, predictor.LADDER_OFFSETS),
+        LADDER_DOWN=predictor._ladder(35, tuple(-o for o in predictor.LADDER_OFFSETS)),
+    )
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
 
 
 def _write_prices_csv(path, quotes, prices=True):
@@ -141,6 +163,9 @@ class FxMrSignalTests(unittest.TestCase):
 # Dampener + thresholds / FLAT band
 # --------------------------------------------------------------------------- #
 class DampenerAndThresholdTests(unittest.TestCase):
+    def setUp(self):
+        _force_default_thresholds(self)
+
     def test_dampener_on_monday_any_hour(self):
         for hour in (3, 10, 22):
             dt = datetime(2026, 11, 30, hour, 0)   # 2026-11-30 is a Monday
@@ -194,6 +219,7 @@ class GaugeAlarmBandTests(unittest.TestCase):
     """FLAT-band runs must never ring; rung crossings behave as designed."""
 
     def setUp(self):
+        _force_default_thresholds(self)
         self.tmp = tempfile.mkdtemp(prefix="gw_alarm_")
         self.pred = os.path.join(self.tmp, "predictions.csv")
         self.alarms = os.path.join(self.tmp, "alarms.csv")
@@ -287,13 +313,32 @@ class MergeAndMigrationTests(unittest.TestCase):
         self.assertAlmostEqual(sum(predictor.WEIGHTS.values()), 1.0, places=6)
 
     def test_tuning_json_matches_verified_config(self):
+        """Validate tuning.json STRUCTURE + invariants + live reload, not
+        hard-coded 62/35 values (the daily agent owns the numbers)."""
         with open(os.path.join(REPO, "tuning.json"), encoding="utf-8") as fh:
             t = json.load(fh)
-        self.assertAlmostEqual(sum(t["weights"].values()), 1.0, places=6)
-        for g in ("oz_mom24", "technical", "consensus", "fx_mr", "gap_mr", "macro_xasset", "news"):
-            self.assertIn(g, t["weights"])
-        self.assertEqual(t["thresholds"], {"up_threshold": 62.0,
-                                           "down_threshold": 35.0})
+        self.assertTrue(str(t.get("version", "")).startswith("13"))
+        self.assertEqual(t.get("calibration_mode"),
+                         "weekly_non_overlapping_hedge")
+        w = t["weights"]
+        for g in ("oz_mom24", "technical", "consensus", "fx_mr", "gap_mr",
+                  "macro_xasset", "news"):
+            self.assertIn(g, w)
+            self.assertTrue(0 < w[g] <= 1, f"weight {g}={w[g]} out of range")
+        self.assertAlmostEqual(sum(w.values()), 1.0, places=6)
+        th = t["thresholds"]
+        up, dn = th["up_threshold"], th["down_threshold"]
+        self.assertTrue(55 <= up <= 70, f"up_threshold {up} outside rails")
+        self.assertTrue(30 <= dn <= 45, f"down_threshold {dn} outside rails")
+        self.assertGreaterEqual(up, dn + 10)          # real FLAT band
+        knobs = t["knobs"]
+        self.assertTrue(0 <= knobs["ladder_confirm"] <= 6)
+        self.assertTrue(0.3 <= knobs["milestone_pct"] <= 1.0)
+        # live reload: predictor really reads these numbers from the file
+        self.assertEqual(predictor._tuned("thresholds", "up_threshold", None),
+                         up)
+        self.assertEqual(predictor._tuned("knobs", "ladder_confirm", None),
+                         knobs["ladder_confirm"])
 
     def test_migrate_pred_csv_appends_fx_mr(self):
         tmp = tempfile.mkdtemp(prefix="gw_mig_")
@@ -452,6 +497,9 @@ class V12BugfixRegressionTests(unittest.TestCase):
 class ZoneMappingTests(unittest.TestCase):
     """_zone() must map every rung to its own distinct index. The down side
     used to collapse every rung into ('down', 0) via min()."""
+
+    def setUp(self):
+        _force_default_thresholds(self)
 
     def test_up_rungs_map_to_distinct_indices(self):
         for i, rung in enumerate(predictor.LADDER_UP):
@@ -624,8 +672,15 @@ class EndToEndSmokeTests(unittest.TestCase):
         self.assertIn("config", data)
         self.assertAlmostEqual(sum(data["config"]["weights"].values()), 1.0, places=3)
         self.assertIn("oz_mom24", data["config"]["weights"])
-        self.assertEqual(data["config"]["thresholds"].get("up_threshold"),
-                         62.0)
+        # thresholds follow tuning.json (65/35 today) - assert the rails,
+        # never a hard-coded number the daily agent is allowed to move
+        th = data["config"]["thresholds"]
+        up, dn = th.get("up_threshold"), th.get("down_threshold")
+        self.assertIsNotNone(up)
+        self.assertIsNotNone(dn)
+        self.assertTrue(55 <= up <= 70)
+        self.assertTrue(30 <= dn <= 45)
+        self.assertGreaterEqual(up, dn + 10)
         groups = (data.get("signals_last60") or {}).get("groups", {})
         self.assertIn("fx_mr", groups)
 
@@ -854,6 +909,673 @@ class V13_1WeightGovernanceTests(unittest.TestCase):
         self.assertEqual(parsed["source"], "yahoo")
         self.assertAlmostEqual(parsed["close"], 100.0, places=3)
         self.assertLess(parsed["change"], 0.0)
+
+
+# --------------------------------------------------------------------------- #
+# v13.2 regression: fx_stress 2-run confirmation hysteresis (Fix 2)
+# --------------------------------------------------------------------------- #
+class FxStressHysteresisTests(unittest.TestCase):
+    """A |24h FX| in [0.6, 1.0) (or |gap Z| >= 1.5) must need 2-run
+    confirmation before selecting fx_stress; >= 1.0% enters immediately;
+    an active fx_stress stays sticky."""
+
+    NORMAL_DT = datetime(2026, 12, 4, 11, 0, 0, tzinfo=timezone.utc)
+
+    def test_single_06_run_from_normal_is_ignored(self):
+        import regime_engine
+        r = regime_engine.select_regime(now_utc=self.NORMAL_DT,
+                                        fx_chg_24h=0.65,
+                                        prev_regime="normal_cairo")
+        self.assertNotEqual(r["regime"], "fx_stress")
+
+    def test_second_confirmed_run_enters_from_normal_cairo(self):
+        import regime_engine
+        r = regime_engine.select_regime(now_utc=self.NORMAL_DT,
+                                        fx_chg_24h=0.65,
+                                        prev_regime="normal_cairo",
+                                        prev_fx_stress=True)
+        self.assertEqual(r["regime"], "fx_stress")
+
+    def test_second_confirmed_run_enters_from_london_overlap(self):
+        import regime_engine
+        ln = datetime(2026, 12, 4, 14, 0, 0, tzinfo=timezone.utc)
+        r = regime_engine.select_regime(now_utc=ln, fx_chg_24h=0.7,
+                                        prev_regime="london_ny_overlap",
+                                        prev_fx_stress=True)
+        self.assertEqual(r["regime"], "fx_stress")
+
+    def test_gap_z_confirmed_entry(self):
+        import regime_engine
+        r = regime_engine.select_regime(now_utc=self.NORMAL_DT, gap_z=1.6,
+                                        prev_regime="normal_cairo",
+                                        prev_fx_stress=True)
+        self.assertEqual(r["regime"], "fx_stress")
+        r2 = regime_engine.select_regime(now_utc=self.NORMAL_DT, gap_z=1.6,
+                                         prev_regime="normal_cairo")
+        self.assertNotEqual(r2["regime"], "fx_stress")
+
+    def test_stays_while_prev_regime_is_fx_stress(self):
+        import regime_engine
+        r = regime_engine.select_regime(now_utc=self.NORMAL_DT,
+                                        fx_chg_24h=0.65,
+                                        prev_regime="fx_stress")
+        self.assertEqual(r["regime"], "fx_stress")
+
+    def test_immediate_entry_at_1pct(self):
+        import regime_engine
+        r = regime_engine.select_regime(now_utc=self.NORMAL_DT,
+                                        fx_chg_24h=1.2,
+                                        prev_regime="normal_cairo",
+                                        prev_fx_stress=False)
+        self.assertEqual(r["regime"], "fx_stress")
+
+    def test_signature_backward_compatible(self):
+        import inspect
+        import regime_engine
+        params = inspect.signature(regime_engine.select_regime).parameters
+        self.assertEqual(params["prev_fx_stress"].default, False)
+
+
+# --------------------------------------------------------------------------- #
+# v13.2 regression: grade_pending() grades the LOGGED direction (Fix 3)
+# --------------------------------------------------------------------------- #
+class GradePendingLoggedDirectionTests(unittest.TestCase):
+    """grade_pending() must grade against the direction actually logged
+    when the call was made - never pct > 50 and never today's tuning.json
+    thresholds (which the daily agent moves)."""
+
+    def _grade_one(self, pct, direction, move_pct, expect):
+        tmp = tempfile.mkdtemp(prefix="gw_gradelog_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pred = os.path.join(tmp, "predictions.csv")
+        prices = os.path.join(tmp, "gold_prices.csv")
+        now = datetime.now(timezone.utc)
+        ts0 = now - timedelta(hours=25)
+        later_price = 6300.0 * (1.0 + move_pct / 100.0)
+        with open(prices, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["timestamp_utc", "gold_21k_sell", "usd_egp", "source"])
+            w.writerow([_ts(ts0), "6300", "50.00", "gold-price-today.com"])
+            w.writerow([_ts(ts0 + timedelta(hours=26)), f"{later_price:.2f}",
+                        "50.00", "gold-price-today.com"])
+        with open(pred, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=predictor.PRED_HEADER)
+            w.writeheader()
+            w.writerow({"timestamp_utc": _ts(ts0),
+                        "timestamp_cairo": _ts(ts0 + timedelta(hours=3)),
+                        "final_pct": pct, "direction": direction,
+                        "price_21k": "6300"})
+        orig = (predictor.PRED_PATH, predictor.CSV_PATH)
+        predictor.PRED_PATH, predictor.CSV_PATH = pred, prices
+        try:
+            self.assertIsNotNone(predictor.grade_pending())
+            with open(pred, newline="", encoding="utf-8") as fh:
+                row = next(csv.DictReader(fh))
+        finally:
+            predictor.PRED_PATH, predictor.CSV_PATH = orig
+        self.assertEqual(row["predicted_correct"], expect,
+                         f"pct={pct} dir={direction} move={move_pct}%")
+
+    def test_pct_50_logged_up_on_up_move(self):
+        # old code: pct == 50 -> predicted_up False -> graded 0 on UP days
+        self._grade_one(50, "UP", 0.5, "1")
+
+    def test_pct_50_logged_down_on_down_move(self):
+        self._grade_one(50, "DOWN", -0.5, "1")
+
+    def test_flat_call_on_real_move_is_wrong(self):
+        # a FLAT call on a >0.1% move must grade 0 in BOTH directions
+        self._grade_one(58, "FLAT", 0.5, "0")
+        self._grade_one(58, "FLAT", -0.5, "0")
+
+    def test_flat_call_on_flat_move_is_right(self):
+        self._grade_one(58, "FLAT", 0.02, "1")
+
+    def test_logged_direction_beats_today_thresholds_up(self):
+        # pct 40 sits in today's DOWN zone, but the LOGGED call was UP and
+        # the price rose -> correct, regardless of current tuning.json
+        self._grade_one(40, "UP", 0.5, "1")
+
+    def test_logged_direction_beats_today_thresholds_flat(self):
+        # pct 66 sits OUTSIDE the current 65/35 FLAT band; logged FLAT +
+        # flat move -> correct by the logged direction, not the band
+        self._grade_one(66, "FLAT", 0.02, "1")
+
+    def test_logged_direction_beats_today_thresholds_down(self):
+        # logged DOWN call on a falling price grades 1 even though pct 66
+        # is in the UP zone of today's tuning.json
+        self._grade_one(66, "DOWN", -0.5, "1")
+
+
+# --------------------------------------------------------------------------- #
+# v13.2 regression: daily_agent digest blind spots + rails (Fix 4)
+# --------------------------------------------------------------------------- #
+class DailyAgentFixTests(unittest.TestCase):
+    def test_alarm_section_has_rolling_stats(self):
+        import daily_agent
+        tmp = tempfile.mkdtemp(prefix="gw_alarms_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "alarms.csv")
+        header = ["timestamp_utc", "timestamp_cairo", "kind", "detail",
+                  "est_pct", "price", "graded", "actual_pct", "verdict"]
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=header)
+            w.writeheader()
+            for i in range(2):                       # pre-v13 misses
+                w.writerow({"timestamp_utc": f"2026-12-01 1{i}:00:00",
+                            "kind": "gauge", "detail": f"up:{i}",
+                            "graded": "1", "verdict": "miss"})
+            for i in range(20):                      # post-v13 hits
+                w.writerow({"timestamp_utc": f"2026-12-08 {i:02d}:00:00",
+                            "kind": "gauge", "detail": f"up:{i}",
+                            "graded": "1", "verdict": "hit"})
+        orig = daily_agent.ALARMS_PATH
+        daily_agent.ALARMS_PATH = path
+        try:
+            res = daily_agent.alarm_section()
+        finally:
+            daily_agent.ALARMS_PATH = orig
+        self.assertEqual(res["card"]["hits"], 20)          # all-time: 20/22
+        self.assertEqual(res["card_recent"]["pct"], 100)   # last 20 graded
+        self.assertEqual(res["card_recent"]["n"], 20)
+        self.assertEqual(res["card_since_v13"]["n"], 20)   # since 2026-12-05
+        self.assertEqual(res["card_since_v13"]["pct"], 100)
+
+    def test_threshold_daily_delta_capped_at_2(self):
+        import daily_agent
+        decisions = {"changes": [{"type": "threshold",
+                                  "name": "up_threshold", "value": 70}]}
+        _w, _k, th, applied, _n = daily_agent.validate_changes(
+            decisions, {"accuracy": {"total_graded": 100}},
+            dict(daily_agent.DEFAULT_WEIGHTS),
+            dict(daily_agent.DEFAULT_KNOBS),
+            {"up_threshold": 62.0, "down_threshold": 35.0})
+        up = next(a for a in applied if a.get("name") == "up_threshold")
+        self.assertEqual(up["to"], 64)               # 62 + 2, NOT 70
+        self.assertEqual(th["up_threshold"], 64)
+
+    def test_threshold_down_delta_capped_at_2(self):
+        import daily_agent
+        decisions = {"changes": [{"type": "threshold",
+                                  "name": "down_threshold", "value": 20}]}
+        _w, _k, th, applied, _n = daily_agent.validate_changes(
+            decisions, {"accuracy": {"total_graded": 100}},
+            dict(daily_agent.DEFAULT_WEIGHTS),
+            dict(daily_agent.DEFAULT_KNOBS),
+            {"up_threshold": 62.0, "down_threshold": 35.0})
+        dn = next(a for a in applied if a.get("name") == "down_threshold")
+        self.assertEqual(dn["to"], 33)               # 35 - 2, NOT 20
+        self.assertEqual(th["down_threshold"], 33)
+
+    def test_threshold_noop_suppressed(self):
+        import daily_agent
+        decisions = {"changes": [{"type": "threshold",
+                                  "name": "up_threshold", "value": 62.0}]}
+        _w, _k, _t, applied, notes = daily_agent.validate_changes(
+            decisions, {"accuracy": {"total_graded": 100}},
+            dict(daily_agent.DEFAULT_WEIGHTS),
+            dict(daily_agent.DEFAULT_KNOBS),
+            {"up_threshold": 62.0, "down_threshold": 35.0})
+        self.assertFalse(applied)                    # no log entries at all
+        self.assertTrue(any("no-op" in n for n in notes))
+
+    def test_knob_noop_suppressed(self):
+        import daily_agent
+        decisions = {"changes": [{"type": "knob",
+                                  "name": "ladder_confirm", "value": 2.0}]}
+        _w, _k, _t, applied, notes = daily_agent.validate_changes(
+            decisions, {"accuracy": {"total_graded": 100}},
+            dict(daily_agent.DEFAULT_WEIGHTS),
+            {"ladder_confirm": 2.0, "milestone_pct": 0.5},
+            dict(daily_agent.DEFAULT_THRESHOLDS))
+        self.assertFalse(applied)
+        self.assertTrue(any("no-op" in n for n in notes))
+
+    def test_recent_rows_includes_v13_columns(self):
+        import daily_agent
+        tmp = tempfile.mkdtemp(prefix="gw_recent_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "predictions.csv")
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=predictor.PRED_HEADER)
+            w.writeheader()
+            w.writerow({"timestamp_utc": "2026-12-10 12:00:00",
+                        "graded_at_utc": "2026-12-11 12:00:00",
+                        "final_pct": "55", "direction": "FLAT",
+                        "regime": "fx_stress", "oz_mom24": "0.1",
+                        "gap_mr": "-0.2", "macro_xasset": "0.3"})
+        orig = daily_agent.PRED_PATH
+        daily_agent.PRED_PATH = path
+        try:
+            rows = daily_agent.recent_rows_section()
+        finally:
+            daily_agent.PRED_PATH = orig
+        self.assertEqual(len(rows), 1)
+        for c in ("regime", "oz_mom24", "gap_mr", "macro_xasset"):
+            self.assertIn(c, rows[0])
+        self.assertEqual(rows[0]["regime"], "fx_stress")
+
+    def test_sys_prompt_lists_real_regimes(self):
+        import daily_agent
+        for name in ("normal_cairo", "overnight_catchup", "london_ny_overlap",
+                     "fx_stress", "tier1_event"):
+            self.assertIn(name, daily_agent.SYS_PROMPT)
+        self.assertNotIn("event_window", daily_agent.SYS_PROMPT)
+        self.assertNotIn("illiquid_gap", daily_agent.SYS_PROMPT)
+
+    def test_apply_code_patch_runs_unit_tests_and_rolls_back(self):
+        import daily_agent
+        tmp = tempfile.mkdtemp(prefix="gw_patch_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        os.makedirs(os.path.join(tmp, "tests"))
+        with open(os.path.join(tmp, "real_prices.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("TARGET = 1\n")
+        with open(os.path.join(tmp, "tests", "test_patch_gate.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys, unittest\n"
+                "sys.path.insert(0, os.path.dirname(\n"
+                "    os.path.dirname(os.path.abspath(__file__))))\n"
+                "import real_prices\n\n"
+                "class PatchGate(unittest.TestCase):\n"
+                "    def test_target(self):\n"
+                "        self.assertEqual(real_prices.TARGET, 1)\n")
+        orig_base = daily_agent.BASE_DIR
+        daily_agent.BASE_DIR = tmp
+        try:
+            # (a) patch that keeps the tests green -> applied
+            ok, detail, touched, _n = daily_agent.apply_code_patch(
+                [{"file": "real_prices.py", "find": "TARGET = 1",
+                  "replace": "TARGET = 1  # verified"}], set())
+            self.assertTrue(ok, detail)
+            self.assertIn("unit tests OK", detail)
+            self.assertEqual(touched, ["real_prices.py"])
+            # (b) patch that breaks the test -> rolled back byte-identical
+            ok2, detail2, _t2, _n2 = daily_agent.apply_code_patch(
+                [{"file": "real_prices.py", "find": "TARGET = 1  # verified",
+                  "replace": "TARGET = 999"}], set())
+            self.assertFalse(ok2, detail2)
+            self.assertIn("unit tests failed", detail2)
+            with open(os.path.join(tmp, "real_prices.py"),
+                      encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "TARGET = 1  # verified\n")
+        finally:
+            daily_agent.BASE_DIR = orig_base
+
+
+# --------------------------------------------------------------------------- #
+# v13.2 regression: telegram_bot callback / dead key / non-text (Fix 5)
+# --------------------------------------------------------------------------- #
+class TelegramBotFixTests(unittest.TestCase):
+    def setUp(self):
+        import telegram_bot
+        self.tb = telegram_bot
+        self.tmp = tempfile.mkdtemp(prefix="gw_bot_")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.tb.SUBS_PATH = os.path.join(self.tmp, "subscribers.csv")
+        self.sent = []
+        self._orig_api, self._orig_send = self.tb._api, self.tb._send
+        self.addCleanup(setattr, self.tb, "_api", self._orig_api)
+        self.addCleanup(setattr, self.tb, "_send", self._orig_send)
+        self.tb._send = (lambda token, chat_id, text, keyboard=None:
+                         self.sent.append((chat_id, text)) or True)
+
+    def test_callback_400_still_sends_confirmation(self):
+        calls = []
+
+        def fake_api(token, method, payload=None, params=None):
+            calls.append(method)
+            if method == "answerCallbackQuery":
+                raise Exception("Bad Request: query is too old")
+            return {"ok": True}
+
+        self.tb._api = fake_api
+        update = {"callback_query": {
+            "id": "cb1", "data": "lang:ar",
+            "from": {"first_name": "Moaz"},
+            "message": {"chat": {"id": 777}}}}
+        self.assertTrue(self.tb.handle_update(update, "tok"))
+        self.assertIn("answerCallbackQuery", calls)
+        self.assertEqual(self.sent, [("777", self.tb.TXT["picked_ar"])])
+
+    def test_start_uses_saved_language(self):
+        self.tb._api = (lambda *a, **k: {"ok": True})
+        self.tb._upsert("555", lang="ar", name="Ali", active=1)
+        update = {"message": {"chat": {"id": "555"},
+                              "from": {"first_name": "Ali"},
+                              "text": "/start"}}
+        self.assertTrue(self.tb.handle_update(update, "tok"))
+        self.assertEqual(self.sent[0][1], self.tb.TXT["welcome_ar"])
+
+    def test_start_defaults_to_english_welcome(self):
+        self.tb._api = (lambda *a, **k: {"ok": True})
+        update = {"message": {"chat": {"id": "999"},
+                              "from": {"first_name": "New"},
+                              "text": "/start"}}
+        self.assertTrue(self.tb.handle_update(update, "tok"))
+        self.assertEqual(self.sent[0][1], self.tb.TXT["welcome_en"])
+
+    def test_non_text_message_is_ignored(self):
+        update = {"message": {"chat": {"id": "42"},
+                              "sticker": {"emoji": "x"}}}
+        self.assertFalse(self.tb.handle_update(update, "tok"))
+        self.assertEqual(self.sent, [])
+
+    def test_no_dead_translation_keys(self):
+        import inspect
+        src = inspect.getsource(self.tb)
+        for key in self.tb.TXT:
+            self.assertIn(f'"{key}"', src, f"dead TXT key: {key}")
+
+
+# --------------------------------------------------------------------------- #
+# v13.2 regression: Arabic alarms, tier1 dynamic ladder, high7 (Fix 7/8)
+# --------------------------------------------------------------------------- #
+class PredictorAlarmLocalizationTests(unittest.TestCase):
+    def setUp(self):
+        _force_default_thresholds(self)
+        self.tmp = tempfile.mkdtemp(prefix="gw_alarmloc_")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.pred = os.path.join(self.tmp, "predictions.csv")
+        self.alarms = os.path.join(self.tmp, "alarms.csv")
+        self.prices = os.path.join(self.tmp, "gold_prices.csv")
+        with open(self.pred, "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerow(predictor.PRED_HEADER)
+        with open(self.alarms, "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerow(predictor.ALARMS_HEADER)
+        self._orig = (predictor.PRED_PATH, predictor.ALARMS_PATH,
+                      predictor.CSV_PATH)
+        predictor.PRED_PATH, predictor.ALARMS_PATH = self.pred, self.alarms
+        predictor.CSV_PATH = self.prices
+        self._confirm = predictor.LADDER_CONFIRM
+        predictor.LADDER_CONFIRM = 0.0          # deterministic ringing
+        self._base = datetime.now(predictor.CAIRO).replace(
+            minute=0, second=0, microsecond=0)
+        # yesterday's pred rows give detect_milestone a baseline
+        yest = (datetime.now(predictor.CAIRO)
+                - timedelta(days=1)).strftime("%Y-%m-%d")
+        yest_utc = datetime.now(timezone.utc) - timedelta(days=1)
+        with open(self.pred, "a", newline="", encoding="utf-8") as fh:
+            dw = csv.DictWriter(fh, fieldnames=predictor.PRED_HEADER)
+            for h in (2, 3, 4):
+                dw.writerow({"timestamp_utc": _ts(yest_utc),
+                             "timestamp_cairo": f"{yest} {h:02d}:00:00",
+                             "final_pct": 50, "direction": "FLAT",
+                             "price_21k": "6000"})
+
+    def tearDown(self):
+        (predictor.PRED_PATH, predictor.ALARMS_PATH,
+         predictor.CSV_PATH) = self._orig
+        predictor.LADDER_CONFIRM = self._confirm
+
+    def _add_run(self, pct):
+        cairo = self._base + timedelta(hours=len(self._rows()) - 3)
+        with open(self.pred, "a", newline="", encoding="utf-8") as fh:
+            csv.DictWriter(fh, fieldnames=predictor.PRED_HEADER).writerow({
+                "timestamp_utc": _ts(cairo - timedelta(hours=3)),
+                "timestamp_cairo": _ts(cairo),
+                "final_pct": pct, "direction": "FLAT",
+                "price_21k": "6300"})
+
+    def _rows(self):
+        with open(self.pred, newline="", encoding="utf-8") as fh:
+            return [r for r in csv.reader(fh) if r]
+
+    def test_arabic_alarm_has_no_english_leak(self):
+        self._add_run(59)
+        res = predictor.detect_gauge_alarm(64, 6300, persist=False)
+        self.assertIsNotNone(res)
+        self.assertNotIn("src", res)            # language-neutral dict
+        ar = "\n".join(predictor.render_alarm(res, "ar"))
+        en = "\n".join(predictor.render_alarm(res, "en"))
+        self.assertIn("تنبيه المؤشر", ar)
+        for leak in ("rough estimate", "Pace check", "measured from",
+                     "GAUGE ALARM"):
+            self.assertNotIn(leak, ar)
+        self.assertIn("GAUGE ALARM", en)
+        self.assertIn("rough estimate", en)     # sanity: EN wording intact
+
+    def test_tier1_event_dynamic_ladder_keeps_flat_silent(self):
+        # tier1_event widens the band to 31..66; gauge 33 is FLAT there and
+        # must stay silent even though 33 is below the DEFAULT down rung 35
+        # (which used to ring a spurious DOWN alarm).
+        self._add_run(37)
+        res = predictor.detect_gauge_alarm(33, 6300, persist=False,
+                                           up_th=66, dn_th=31)
+        self.assertIsNone(res)
+        # ...but a genuine crossing of the DYNAMIC down rung 31 still rings
+        self._add_run(33)
+        res2 = predictor.detect_gauge_alarm(30, 6300, persist=False,
+                                            up_th=66, dn_th=31)
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2["side"], "down")
+        self.assertEqual(res2["rung"], 31)
+        ar = "\n".join(predictor.render_alarm(res2, "ar"))
+        self.assertNotIn("rough estimate", ar)
+        self.assertIn("تقدير مبدئي", ar)
+
+    def _write_price_series(self, points):
+        now = datetime.now(timezone.utc)
+        with open(self.prices, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["timestamp_utc", "gold_21k_sell", "ounce_usd",
+                        "usd_egp", "source"])
+            for offset, price in points:
+                w.writerow([_ts(now - timedelta(days=offset)), price, "3700",
+                            "55", "gold-price-today.com"])
+            # the row the scraper appended seconds before this predictor run
+            w.writerow([_ts(now), "6400", "3701", "55",
+                        "gold-price-today.com"])
+
+    def test_high7_ignores_just_appended_row(self):
+        self._write_price_series([(6, "6000"), (5, "6000"), (4, "6000"),
+                                  (3, "6000"), (2, "6000")])
+        res = predictor.detect_milestone(6400.0, persist=False)
+        self.assertIsNotNone(res)
+        self.assertTrue(res["high7"])
+
+    def test_high7_false_when_a_higher_price_exists(self):
+        self._write_price_series([(6, "6000"), (3, "6600")])
+        res = predictor.detect_milestone(6400.0, persist=False)
+        self.assertIsNotNone(res)
+        self.assertFalse(res["high7"])
+
+
+# --------------------------------------------------------------------------- #
+# v13.2 regression: intl-spot-estimate isolation (Fix 9)
+# --------------------------------------------------------------------------- #
+class IntlSpotEstimateTests(unittest.TestCase):
+    PRIMARY = "gold-price-today.com"
+
+    def _write(self, path, rows):
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["timestamp_utc", "gold_21k_sell", "ounce_usd",
+                        "usd_egp", "source"])
+            w.writerows(rows)
+
+    def _tmp_csv(self, rows, prefix="gw_intl_"):
+        tmp = tempfile.mkdtemp(prefix=prefix)
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "gold_prices.csv")
+        self._write(path, rows)
+        return path
+
+    def test_fx_mean_reversion_ignores_estimate_rows(self):
+        path = self._tmp_csv([
+            (_ts(NOW - timedelta(hours=25)), "6300", "3700", "50.00",
+             self.PRIMARY),
+            (_ts(NOW - timedelta(hours=1)), "6300", "3700", "50.00",
+             self.PRIMARY),
+            # one estimate row would fake a -4% FX drop if it leaked in
+            (_ts(NOW - timedelta(minutes=30)), "6100", "3650", "48.00",
+             "intl-spot-estimate"),
+        ])
+        res = predictor.fx_mean_reversion(path, now=NOW)
+        self.assertEqual(res["score"], 0.0)
+        self.assertIn("quiet", res["detail"])
+
+    def test_oz_momentum_ignores_estimate_rows(self):
+        path = self._tmp_csv([
+            (_ts(NOW - timedelta(hours=25)), "6300", "3700", "50.00",
+             self.PRIMARY),
+            (_ts(NOW - timedelta(hours=1)), "6300", "3700", "50.00",
+             self.PRIMARY),
+            (_ts(NOW - timedelta(minutes=30)), "6100", "3650", "48.00",
+             "intl-spot-estimate"),
+        ])
+        res = predictor.oz_momentum_24h(path, now=NOW)
+        self.assertEqual(res["chg_24h"], 0.0)
+        self.assertEqual(res["score"], 0.0)
+
+    def test_latest_karat_prices_ignores_estimate_rows(self):
+        import technical
+        path = self._tmp_csv([
+            (_ts(NOW - timedelta(hours=25)), "6300", "3700", "55.00",
+             self.PRIMARY),
+            (_ts(NOW - timedelta(hours=2)), "6301", "3701", "55.00",
+             self.PRIMARY),
+            (_ts(NOW - timedelta(hours=1)), "6100", "3650", "52.00",
+             "intl-spot-estimate"),
+        ])
+        k = technical.latest_karat_prices(path)
+        self.assertEqual(k["21k"], 6301.0)
+        self.assertEqual(k["usd_egp"], 55.0)
+
+    def test_local_premium_last_row_ignores_estimate(self):
+        import local_premium
+        path = self._tmp_csv([
+            (_ts(NOW - timedelta(hours=25)), "6300", "3700", "55.00",
+             self.PRIMARY),
+            (_ts(NOW - timedelta(hours=2)), "6301", "3701", "55.00",
+             self.PRIMARY),
+            (_ts(NOW - timedelta(hours=1)), "6100", "3650", "52.00",
+             "intl-spot-estimate"),
+        ])
+        row = local_premium._last_row(path)
+        self.assertEqual(float(row["gold_21k_sell"]), 6301.0)
+        self.assertEqual(float(row["usd_egp"]), 55.0)
+
+    def test_main_price_series_ignores_estimate_rows(self):
+        path = self._tmp_csv([
+            (_ts(NOW - timedelta(hours=25)), "6300", "3700", "50.00",
+             self.PRIMARY),
+            (_ts(NOW - timedelta(hours=2)), "6301", "3701", "50.00",
+             self.PRIMARY),
+            (_ts(NOW - timedelta(hours=1)), "6100", "3650", "48.00",
+             "intl-spot-estimate"),
+        ])
+        orig = predictor.CSV_PATH
+        predictor.CSV_PATH = path
+        try:
+            series = predictor._main_price_series()
+        finally:
+            predictor.CSV_PATH = orig
+        prices = [p for _, p in series]
+        self.assertEqual(prices[-1], 6301.0)
+        self.assertNotIn(6100.0, prices)
+
+    def test_fallback_to_all_rows_when_primary_thin(self):
+        import technical
+        path = self._tmp_csv([
+            (_ts(NOW - timedelta(hours=25)), "6300", "3700", "50.00",
+             self.PRIMARY),
+            (_ts(NOW - timedelta(hours=1)), "6120", "3652", "48.00",
+             "intl-spot-estimate"),
+        ])
+        k = technical.latest_karat_prices(path)
+        self.assertEqual(k["21k"], 6120.0)
+
+
+# --------------------------------------------------------------------------- #
+# v13.2 regression: --offline makes ZERO http calls (Fix 10)
+# --------------------------------------------------------------------------- #
+class OfflineForecasterTests(unittest.TestCase):
+    def _make_csv(self, tmp):
+        path = os.path.join(tmp, "gold_prices.csv")
+        now = datetime.now(timezone.utc)
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["timestamp_utc", "gold_21k_sell", "ounce_usd",
+                        "usd_egp", "source"])
+            w.writerow([_ts(now - timedelta(hours=2)), "6300", "3700",
+                        "55.00", "gold-price-today.com"])
+            w.writerow([_ts(now - timedelta(hours=1)), "6301", "3701",
+                        "55.00", "gold-price-today.com"])
+        return path
+
+    def test_offline_makes_zero_http_calls(self):
+        import local_premium
+        import long_run_forecaster
+        import macro_feeds
+        tmp = tempfile.mkdtemp(prefix="gw_offline_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        csv_path = self._make_csv(tmp)
+
+        def _forbidden(*a, **k):
+            raise AssertionError("network call attempted in --offline mode")
+
+        with unittest.mock.patch.object(local_premium, "official_usdegp",
+                                        _forbidden), \
+             unittest.mock.patch.object(macro_feeds, "fetch_macro",
+                                        _forbidden):
+            data = long_run_forecaster.run_forecast(csv_path=csv_path,
+                                                    fetch_live_macro=False)
+        self.assertEqual(data["official_fx"], 55.0)     # sagha fallback
+        self.assertEqual(data["parallel_gap_pct"], 0.0)
+        self.assertGreater(data["spot_21k"], 0)
+        self.assertEqual(len(data["scenarios"]), 4)
+
+    def test_offline_uses_last_logged_official_fx(self):
+        import long_run_forecaster
+        tmp = tempfile.mkdtemp(prefix="gw_offline2_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        csv_path = self._make_csv(tmp)
+        pred = os.path.join(tmp, "predictions.csv")
+        with open(pred, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=predictor.PRED_HEADER)
+            w.writeheader()
+            w.writerow({"timestamp_utc": _ts(datetime.now(timezone.utc)),
+                        "usdegp_official": "53.8"})
+        data = long_run_forecaster.run_forecast(csv_path=csv_path,
+                                                fetch_live_macro=False)
+        self.assertEqual(data["official_fx"], 53.8)
+        self.assertAlmostEqual(data["parallel_gap_pct"],
+                               (55.0 / 53.8 - 1.0) * 100.0, places=2)
+
+
+# --------------------------------------------------------------------------- #
+# v13.2 regression: verify_level numeric boundaries (Fix 10)
+# --------------------------------------------------------------------------- #
+class NewsLevelBoundaryTests(unittest.TestCase):
+    def test_500_does_not_match_inside_15000(self):
+        import news_reader
+        self.assertFalse(news_reader.verify_level(
+            500, "EGP/gram", "Gold hit 15000 today"))
+
+    def test_exact_number_matches(self):
+        import news_reader
+        self.assertTrue(news_reader.verify_level(
+            15000, "EGP/gram", "Gold hit 15000 today"))
+        self.assertTrue(news_reader.verify_level(
+            500, "EGP/gram", "gold trades at 500 today"))
+
+    def test_comma_thousands_still_match(self):
+        import news_reader
+        self.assertTrue(news_reader.verify_level(
+            3500, "EGP/gram", "price reached 3,500 per gram"))
+
+    def test_decimal_variant_matches(self):
+        import news_reader
+        self.assertTrue(news_reader.verify_level(
+            3705.5, "USD/ounce", "spot at 3705.5 dollars"))
+
+    def test_trailing_digits_stay_bounded(self):
+        import news_reader
+        # "150" must not match inside "1503"
+        self.assertFalse(news_reader.verify_level(
+            150, "USD/gram", "prices around 1503 continue"))
 
 
 if __name__ == "__main__":

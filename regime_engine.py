@@ -7,8 +7,10 @@ Selects the active market regime and weight vector across all 7 signal groups:
 
 Priority order (highest first):
   1. tier1_event      : ±4h around scheduled FOMC, CBE MPC, US CPI/NFP
-  2. fx_stress        : |24h USD/EGP move| >= 0.6% or |parallel gap Z| >= 1.5
-                        (requires 2 consecutive runs unless |24h FX| >= 1.0%)
+  2. fx_stress        : |24h USD/EGP move| >= 1.0% immediately, or
+                        |move| >= 0.6% / |parallel gap Z| >= 1.5 confirmed
+                        for 2 consecutive runs (prev_fx_stress or the
+                        previous run was already fx_stress)
   3. overnight_catchup: 23:00-08:00 UTC (Cairo Sagha closed; SGE/LBMA active)
   4. london_ny_overlap: 12:00-16:00 UTC (peak global liquidity / 180-220% ATR)
   5. normal_cairo     : standard Cairo active session
@@ -106,8 +108,16 @@ def _renorm(weights):
 
 def select_regime(now_utc=None, fx_chg_24h=None, gap_z=None,
                   prev_regime=None, base_up=62, base_down=35,
-                  calibrated_weights=None, calendar_path=CALENDAR_PATH):
+                  calibrated_weights=None, calendar_path=CALENDAR_PATH,
+                  prev_fx_stress=False):
     """Determine active regime, dynamic weights, and event-adjusted thresholds.
+
+    2-run confirmation hysteresis for fx_stress: a |24h FX| in [0.6, 1.0)
+    (or |gap Z| >= 1.5) only selects fx_stress when the previous run also
+    signalled stress (`prev_fx_stress=True`) or already sat in fx_stress
+    (`prev_regime == "fx_stress"`).  A move >= 1.0% enters immediately.
+    All confirmation arguments default off so existing callers and tests
+    keep working unchanged.
 
     Returns dict with keys:
       regime, label_en, label_ar, weights, up_threshold, down_threshold,
@@ -123,10 +133,13 @@ def select_regime(now_utc=None, fx_chg_24h=None, gap_z=None,
     # Priority 1: Tier-1 macro / central bank window (±4h)
     if ev is not None:
         regime = "tier1_event"
-    # Priority 2: FX / Parallel-dollar stress (immediate at >=1.0% FX or hysteresis at >=0.6% / Z>=1.5)
+    # Priority 2: FX / Parallel-dollar stress. >=1.0% FX is immediate; the
+    # softer 0.6% / Z>=1.5 rule needs 2-run confirmation (real hysteresis:
+    # the old "fx_stress_pending" value was never produced, so the rule
+    # could never fire from a non-stress regime).
     elif fx_abs >= 1.0 or (
         (fx_abs >= 0.6 or gz_abs >= 1.5)
-        and prev_regime in ("fx_stress", "fx_stress_pending", None)
+        and (prev_fx_stress or prev_regime == "fx_stress")
     ):
         regime = "fx_stress"
     # Priority 3: Cairo closed / overnight catch-up (23:00-08:00 UTC)

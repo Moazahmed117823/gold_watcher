@@ -96,7 +96,13 @@ def load_series(csv_path, prefer_primary=True, min_primary_rows=60,
 
 
 def latest_karat_prices(csv_path=CSV_PATH):
-    """Return latest {'24k': float|None, '21k': float|None, '18k': float|None, 'ounce': float|None, 'usd_egp': float|None}."""
+    """Return latest {'24k': float|None, '21k': float|None, '18k': float|None, 'ounce': float|None, 'usd_egp': float|None}.
+
+    Prefers rows scraped from PRIMARY_SOURCE; an 'intl-spot-estimate' row
+    (official-FX based, ~4% below Sagha FX) is only used when the primary
+    source has fewer than 2 rows of its own, so one estimate row can never
+    paint a phantom price/FX drop into the headline karat prices.
+    """
     out = {"24k": None, "21k": None, "18k": None, "ounce": None, "usd_egp": None}
     if not os.path.exists(csv_path):
         return out
@@ -106,7 +112,16 @@ def latest_karat_prices(csv_path=CSV_PATH):
         if len(rows) < 2:
             return out
         col = {name: i for i, name in enumerate(rows[0])}
-        last = rows[-1]
+        body = rows[1:]
+        src_i = col.get("source")
+        if src_i is not None:
+            primary = [r for r in body
+                       if len(r) > src_i and r[src_i] == PRIMARY_SOURCE]
+            if len(primary) >= 2:
+                body = primary
+        if not body:
+            return out
+        last = body[-1]
         for key, cname in (("24k", "gold_24k_sell"), ("21k", "gold_21k_sell"),
                            ("18k", "gold_18k_sell"), ("ounce", "ounce_usd"),
                            ("usd_egp", "usd_egp")):

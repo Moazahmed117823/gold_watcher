@@ -238,9 +238,17 @@ def handle_update(update, token):
                            name=(cb.get("from") or {}).get("first_name", "")):
                 _send(token, chat_id, TXT["full"])
                 return True
-            _api(token, "answerCallbackQuery",
-                 payload={"callback_query_id": cb.get("id"),
-                          "text": "✅ English" if lang == "en" else "✅ تم"})
+            # poll_once() runs hourly, so by now the callback is usually
+            # older than Telegram's answer window and answerCallbackQuery
+            # fails with HTTP 400 "query is too old". That must never stop
+            # the actual language-confirmation message from going out.
+            try:
+                _api(token, "answerCallbackQuery",
+                     payload={"callback_query_id": cb.get("id"),
+                              "text": "✅ English" if lang == "en" else "✅ تم"})
+            except Exception as err:  # noqa: BLE001 - cosmetic ack, keep going
+                print(f"  [bot] answerCallbackQuery skipped: {err}",
+                      file=sys.stderr)
             _send(token, chat_id, TXT[f"picked_{lang}"])
             return True
         return False
@@ -254,13 +262,20 @@ def handle_update(update, token):
     frm = msg.get("from") or {}
     name = frm.get("first_name", "")
     text = (msg.get("text") or "").strip().lower()
+    if not text:
+        # sticker / photo / voice etc: no command to act on - stay silent
+        # instead of spamming the command hint back.
+        return False
 
     if text.startswith("/start"):
         cur = _sub_lang(chat_id)
         if not _upsert(chat_id, lang=cur, name=name, active=1):
             _send(token, chat_id, TXT["full"])
             return True
-        _send(token, chat_id, TXT["welcome_en"], WELCOME_KEYBOARD)
+        # greet returning users in the language they already picked
+        # (keeps TXT["welcome_ar"] live instead of a dead key)
+        welcome = TXT[f"welcome_{cur}"] if cur in LANGS else TXT["welcome_en"]
+        _send(token, chat_id, welcome, WELCOME_KEYBOARD)
         return True
     if text.startswith("/en"):
         if not _upsert(chat_id, lang="en", name=name, active=1):

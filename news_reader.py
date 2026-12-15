@@ -168,7 +168,13 @@ def verify_level(price, unit, body):
     if abs(price_f - round(price_f)) > 1e-9:
         candidates.append(f"{price_f:.1f}")
         candidates.append(f"{price_f:.2f}")
-    return any(c.replace(",", "") in nb for c in candidates)
+    # Numeric-boundary match: the candidate must not sit INSIDE a larger
+    # number ("500" inside "15000") and must not swallow trailing digits.
+    for c in candidates:
+        c = c.replace(",", "")
+        if re.search(rf"(?<!\d){re.escape(c)}(?!\d)", nb):
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------- #

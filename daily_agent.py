@@ -168,7 +168,8 @@ SYS_PROMPT = (
     "(TradingView MTF), fx_mr (Sagha USD/EGP 24h mean-reversion), gap_mr "
     "(local fair-value premium z-score), macro_xasset (DXY/US10Y/GDX/GLD), "
     "and news (capped). regime_engine.py shifts weights dynamically across "
-    "normal / fx_stress / event_window / illiquid_gap regimes.\n"
+    "the 5 real regimes: normal_cairo / overnight_catchup / "
+    "london_ny_overlap / fx_stress / tier1_event.\n"
     "- Focus your daily changes only on knobs (ladder_confirm, milestone_pct) "
     "and FLAT thresholds (up_threshold, down_threshold) when clearly backed "
     "by accuracy/alarm data.\n"
@@ -380,7 +381,24 @@ def alarm_section():
               for r in rows[-5:]]
     card = ({"hits": hits, "n": len(graded),
              "pct": round(100.0 * hits / len(graded))} if graded else None)
-    return {"card": card, "recent": recent}
+
+    def _card(subset):
+        if not subset:
+            return None
+        h = sum(1 for r in subset
+                if str(r.get("verdict", "")).strip().lower() in ("hit", "beat"))
+        return {"hits": h, "n": len(subset),
+                "pct": round(100.0 * h / len(subset))}
+
+    # Rolling windows alongside the all-time card: the all-time number is
+    # dominated by pre-v13 misses (the old anti-twitch and grading logic),
+    # so without it the LLM stays anchored to stale history and keeps
+    # 'fixing' already-fixed twitchiness.
+    card_recent = _card(graded[-20:])                       # last 20 graded
+    card_since = _card([r for r in graded
+                        if (r.get("timestamp_utc") or "") >= "2026-12-05"])
+    return {"card": card, "card_recent": card_recent,
+            "card_since_v13": card_since, "recent": recent}
 
 
 def group_section():
@@ -414,8 +432,9 @@ def recent_rows_section(k=8):
     out = []
     for r in graded:
         out.append({c: r.get(c) for c in
-                    ("timestamp_utc", "final_pct", "direction", "technical",
-                     "consensus", "news", "fx_mr", "price_21k",
+                    ("timestamp_utc", "final_pct", "direction", "regime",
+                     "technical", "consensus", "news", "fx_mr", "oz_mom24",
+                     "gap_mr", "macro_xasset", "price_21k",
                      "price_24h_later", "predicted_correct")})
     return out
 
@@ -720,21 +739,32 @@ def validate_changes(decisions, digest, weights, knobs, thresholds, allow_llm_we
                     notes.append(f"dropped knob change: unknown {name!r}")
                     continue
                 lo, hi = KNOB_RANGES[name]
-                v = _clamp(float(c["value"]), lo, hi)
+                v = round(_clamp(float(c["value"]), lo, hi), 3)
+                if abs(v - knobs[name]) < 1e-9:
+                    # 62.0 -> 62 style no-ops must not pollute tuning_log.csv
+                    notes.append(f"dropped no-op knob {name!r} "
+                                 f"(already {knobs[name]})")
+                    continue
                 applied.append({"type": "knob", "name": name,
-                                "from": knobs[name], "to": round(v, 3)})
-                knobs[name] = round(v, 3)
+                                "from": knobs[name], "to": v})
+                knobs[name] = v
             elif ctype == "threshold":
                 name = str(c.get("name", "")).strip().lower()
                 if name not in THRESH_RANGES:
                     notes.append(f"dropped threshold change: unknown {name!r}")
                     continue
                 lo, hi = THRESH_RANGES[name]
-                v = _clamp(float(c["value"]), lo, hi)
+                v = int(_clamp(float(c["value"]), lo, hi))
                 key = "up_threshold" if name == "up_threshold" else "down_threshold"
+                # cap the daily move at +/-2 points around the CURRENT value
+                v = int(_clamp(v, thresholds[key] - 2, thresholds[key] + 2))
+                if abs(v - thresholds[key]) < 1e-9:
+                    notes.append(f"dropped no-op threshold {key!r} "
+                                 f"(already {thresholds[key]})")
+                    continue
                 applied.append({"type": "threshold", "name": key,
-                                "from": thresholds[key], "to": int(v)})
-                thresholds[key] = int(v)
+                                "from": thresholds[key], "to": v})
+                thresholds[key] = v
             else:
                 notes.append(f"dropped unknown change type {ctype!r}")
         except (KeyError, TypeError, ValueError) as err:
@@ -981,13 +1011,21 @@ def apply_code_patch(blocks, known_hosts):
             if r.returncode != 0:
                 raise RuntimeError(f"import test failed for {mod}: "
                                    f"{r.stderr.decode()[-300:]}")
+        # full unit-test gate: a patch that breaks ANY test rolls back
+        r = subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
+            cwd=BASE_DIR, capture_output=True, timeout=900, check=False)
+        if r.returncode != 0:
+            tail = (r.stderr.decode() or r.stdout.decode())[-300:]
+            raise RuntimeError(f"unit tests failed after patch: {tail}")
     except Exception as err:  # noqa: BLE001
         for rel, text in originals.items():     # rollback, byte-identical
             with open(_repo_file(rel), "w", encoding="utf-8") as fh:
                 fh.write(text)
         return False, f"validation failed -> rolled back: {err}", \
             sorted(patched), 0
-    return True, "applied + compiled + imported OK", sorted(patched), added
+    return True, "applied + compiled + imported + unit tests OK", \
+        sorted(patched), added
 
 
 def commit_code_patch(files, why):
