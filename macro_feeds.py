@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-Cross-asset macro & gold-equity leading signal (v13.1).
-=======================================================
-Fetches free, zero-key cross-asset quotes to capture the primary global
-drivers of gold:
+Cross-asset macro signal (v14).
+===============================
+Fetches free, zero-key quotes for the two primary global drivers of gold
+and scores them volatility-normalized via math.tanh(z / 2):
   - DXY   (US Dollar Index, inverted: stronger USD pressures gold)
   - US10Y (US 10Y Treasury Yield, inverted: higher yields raise opp. cost)
-  - GDX vs GLD (Gold miners operating leverage relative to bullion)
-  - VIX   (Equity volatility: VIX > 25 dampens risk-on miner signal due to
-           temporary margin-call liquidation risk)
 
-Resilience pipeline (v13.1):
-  1. Single TradingView batch POST (/global/scan) — avoids 5 rapid GET 403s.
+v14: GDX/GLD and the VIX miner-dampener were DROPPED from the score
+(miner leverage duplicated the bullion trend and VIX gating added noise).
+score = 0.5*tanh((-dxy_chg/0.8)/2) + 0.5*tanh((-us10y_chg/2.5)/2),
+renormalized when one leg is unavailable; fail-soft weight=0.0 when both
+are. The 3-tier fetch resilience is kept:
+  1. Single TradingView batch POST (/global/scan) - avoids 5 rapid GET 403s.
   2. Polite per-symbol TradingView GET for any missing ticker.
   3. Yahoo Finance v8 public chart API fallback for any still-missing ticker.
 
@@ -20,6 +21,7 @@ renormalizes cleanly without crashing.
 """
 import argparse
 import json
+import math
 import sys
 import time
 
@@ -38,17 +40,11 @@ HEADERS = {
 SYMBOLS = {
     "dxy": "TVC:DXY",
     "us10y": "TVC:US10Y",
-    "gdx": "AMEX:GDX",
-    "gld": "AMEX:GLD",
-    "vix": "TVC:VIX",
 }
 
 YAHOO_SYMBOLS = {
     "dxy": "DX-Y.NYB",
     "us10y": "^TNX",
-    "gdx": "GDX",
-    "gld": "GLD",
-    "vix": "^VIX",
 }
 
 
@@ -142,48 +138,33 @@ def _fetch_yahoo_one(ticker, timeout=10):
 def score_from_quotes(quotes):
     """Compute cross-asset score in [-1, +1] from fetched quotes dict.
 
-    Weights inside macro_xasset:
-      - DXY daily % change (inverted, +/-0.8% saturates)   : 40%
-      - US10Y daily % change (inverted, +/-2.5% saturates) : 35%
-      - GDX - GLD daily relative performance (+/-2.0% sat) : 25%
-    If VIX > 25, dampens GDX/GLD equity-beta component by 50%.
+    v14: DXY + US10Y only (GDX/GLD/VIX quotes are ignored if present):
+      score = 0.5 * tanh((-dxy_chg / 0.8) / 2.0)
+            + 0.5 * tanh((-us10y_chg / 2.5) / 2.0)
+    When one of the two legs is unavailable the score renormalizes over
+    the available one; when both are unavailable the signal is offline
+    (weight 0.0) so the caller renormalizes cleanly.
     """
-    parts = []
     num, den = 0.0, 0.0
+    parts = []
 
     dxy = quotes.get("dxy") or {}
     if isinstance(dxy.get("change"), (int, float)):
-        s_dxy = _clip(-float(dxy["change"]) / 0.8)
-        num += 0.40 * s_dxy
-        den += 0.40
+        s_dxy = math.tanh((-float(dxy["change"]) / 0.8) / 2.0)
+        num += 0.5 * s_dxy
+        den += 0.5
         parts.append(f"DXY {float(dxy['change']):+.2f}%")
 
     us10y = quotes.get("us10y") or {}
     if isinstance(us10y.get("change"), (int, float)):
-        s_y = _clip(-float(us10y["change"]) / 2.5)
-        num += 0.35 * s_y
-        den += 0.35
+        s_y = math.tanh((-float(us10y["change"]) / 2.5) / 2.0)
+        num += 0.5 * s_y
+        den += 0.5
         close_y = us10y.get("close")
         if isinstance(close_y, (int, float)):
             parts.append(f"US10Y {float(close_y):.2f}% ({float(us10y['change']):+.1f}%)")
         else:
             parts.append(f"US10Y {float(us10y['change']):+.1f}%")
-
-    gdx = quotes.get("gdx") or {}
-    gld = quotes.get("gld") or {}
-    vix = quotes.get("vix") or {}
-    vix_val = float(vix["close"]) if isinstance(vix.get("close"), (int, float)) else None
-    if isinstance(gdx.get("change"), (int, float)) and isinstance(gld.get("change"), (int, float)):
-        rel = float(gdx["change"]) - float(gld["change"])
-        s_miners = _clip(rel / 2.0)
-        if vix_val is not None and vix_val > 25.0:
-            s_miners *= 0.5
-        num += 0.25 * s_miners
-        den += 0.25
-        parts.append(f"GDX/GLD {rel:+.2f}%")
-
-    if vix_val is not None:
-        parts.append(f"VIX {vix_val:.1f}")
 
     if den <= 0:
         return {
@@ -205,7 +186,7 @@ def score_from_quotes(quotes):
 
 
 def fetch_macro(timeout=10):
-    """Fetch DXY, US10Y, GDX, GLD, VIX fail-softly and return signal dict."""
+    """Fetch DXY + US10Y fail-softly (3-tier resilience) and return the signal."""
     quotes = {}
     # 1) Single TradingView batch POST
     try:
@@ -239,7 +220,7 @@ def fetch_macro(timeout=10):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Cross-asset macro signal (DXY/US10Y/GDX/GLD/VIX)")
+    ap = argparse.ArgumentParser(description="Cross-asset macro signal (DXY/US10Y)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
     res = fetch_macro()

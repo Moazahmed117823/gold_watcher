@@ -90,7 +90,7 @@ TXT = {
     "nodata_en": "No readings yet - the next report will have one.",
     "nodata_ar": "لا توجد قراءات بعد - التقرير القادم سيحتوي واحدة.",
 }
-DIR_AR = {"UP": "صاعد", "DOWN": "هابط", "FLAT": "مسطح"}
+DIR_AR = {"UP": "صاعد", "DOWN": "هابط", "NEUTRAL": "محايد", "FLAT": "مستقر"}
 CONF_AR = {"strong": "قوي", "moderate": "متوسط", "low": "ضعيف"}
 
 

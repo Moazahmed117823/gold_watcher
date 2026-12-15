@@ -1,41 +1,42 @@
 #!/usr/bin/env python3
 """
-Prediction gauge orchestrator (v12).
-==============================
-Runs the four signal groups (technical, consensus, news, fx_mr), merges them
-into one bias percentage, logs every prediction, self-grades yesterday's
-calls, maintains the 7-day "levels map" from verified analyst levels, and
-sends a compact Telegram message only when it is worth sending (gauge-ladder
-alarm, sell-window milestone, direction flip, >=15-point move, first run of
-the Cairo day, or --force).
+Prediction gauge orchestrator (v14 - walk-forward-verified redesign).
+======================================================================
+Runs the signal groups (stale, technical, consensus, news, macro_xasset,
+plus the shadow-logged oz_mom24 / fx_mr / gap_mr at weight 0.0), merges
+them into one raw score, shrinks it by the Sagha spread and any tier-1
+event window, and turns it into an UP / DOWN / NEUTRAL call (never FLAT).
+Every run is logged, self-graded 24h later, and a compact Telegram message
+is sent only when it is worth sending (ladder alarm, sell-window milestone,
+direction flip, >=15-point move, first run of the Cairo day, or --force).
 Morning runs also prepend daily/weekly/monthly digests of past performance.
 
-v12 additions (verified by a 60/40 walk-forward on the graded log, see
-tuning.json / data/tuning_log.csv):
-  - fx_mr group: 24h USD/EGP mean-reversion signal read from gold_prices.csv
-    (the source site computes its 21K price from the parallel USD/EGP rate,
-    so FX spikes partially revert and drag the local price along).
-  - Rebalanced weights 45/25/10/20 (technical/consensus/news/fx_mr) and a
-    stricter FLAT band (62/35) after the walk-forward.
-  - Raw-bias dampener (x0.65) during Monday and Cairo 08:00-11:59, the two
-    windows whose calls historically underperform.
-  - Ladder rungs now derive from the thresholds (they sit a fixed offset
-    beyond the FLAT band edge), so the FLAT band never rings alarms.
+v14 additions (strategy redesign, see tuning.json / data/tuning_log.csv):
+  - NEW self-gating `stale` group: log-gap between the global ounce and the
+    ounce anchor at the last Sagha reprice, vol-normalized. When the local
+    price sits still while gold moves abroad, the gap predicts the catch-up
+    move; it resets to 0 the moment the Sagha reprices (self-gating).
+  - oz_mom24 / fx_mr / gap_mr stay computed and logged but carry 0.0
+    weight in the active merge (pure shadow monitoring now).
+  - technical.py reduced to SMA-gap + 48h-return tanh(z/2) components;
+    macro_feeds.py reduced to DXY + US10Y (GDX/GLD/VIX dropped).
+  - regime_engine.py: TWO session states (frozen 23-08 UTC / open 09-22
+    UTC) instead of five regimes; tier-1 events SHRINK the score by 0.5
+    within +/-2h instead of widening thresholds.
+  - Sagha spread shrink k = min(1, median_spread / current_spread) applied
+    to the raw score (wide spreads = stressed tape -> trust the trend less).
+  - Direction calls gate on a pre-shrink quantile threshold tau (median
+    |raw_score| of the trailing 60 days, floor 30 rows) instead of the old
+    62/35 gauge band; the Monday/morning 0.65 dampener was REMOVED.
+  - Display-only gauge is capped to 30-70; calls are UP / DOWN / NEUTRAL.
+  - Weekly Hedge weight calibration stays FROZEN until 120 independent
+    days accumulate (daily_agent.py, calibration_mode v14_frozen_until_120d).
+  - Ladder rungs now derive from tau (the display band edges are
+    50 +/- 50*tau), so a NEUTRAL gauge can never ring an UP/DOWN alarm.
 
-v11 additions:
-  - SELL WINDOW milestone: flags when the 21K price rises a certain amount
-    above the day's average price (yesterday's outlier-trimmed average during
-    the first hours of the Cairo day) - the classic local "chance to sell".
-  - Fresh alarms: the ladder alarm describes the run it fires in (no lag).
-  - Anti-twitch: a weak crossing must clear its rung by LADDER_CONFIRM pts
-    (or hold for 2 runs) before it rings; strong jumps ring instantly.
-  - Alarm report card: past alarms are graded (data/alarms.csv) and scored.
-  - Dual accuracy: direction-only accuracy shown next to the strict one.
-  - Honest window wording + pace note (24h speed vs the usual pace).
-  - Multi-recipient Telegram with per-recipient language (English/Arabic).
-  - Self-service subscribers: anyone can /start the bot, pick English or
-    Arabic, and get every report - the maintainer touches nothing
-    (telegram_bot.py; data/subscribers.csv).
+v11 additions kept: SELL WINDOW milestone, fresh alarms + anti-twitch,
+alarm report card, dual accuracy, honest window wording, multi-recipient
+Telegram with per-recipient language, self-service subscribers.
 
 Files written (all committed by the workflow):
     data/predictions.csv     one row per run + grading columns
@@ -55,6 +56,7 @@ Usage:
 import argparse
 import csv
 import json
+import math
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -95,7 +97,8 @@ PRED_HEADER = ["timestamp_utc", "timestamp_cairo", "final_pct", "direction",
                "price_24h_later", "predicted_correct", "graded_at_utc",
                "usdegp_official", "parallel_gap_pct", "real_premium_pct",
                "formula_dev_pct", "fx_mr",
-               "oz_mom24", "gap_mr", "macro_xasset", "regime"]  # v13 cols LAST
+               "oz_mom24", "gap_mr", "macro_xasset", "regime",   # v13 cols
+               "stale", "spread_k", "raw_score"]               # v14 cols LAST
 LEVELS_HEADER = ["timestamp_utc", "price", "unit", "type", "title"]
 ALARMS_HEADER = ["timestamp_utc", "timestamp_cairo", "kind", "detail",
                  "est_pct", "price", "graded", "actual_pct", "verdict"]
@@ -128,24 +131,19 @@ def _tuned(section, key, default):
 # Weights are env-tunable so recalibration never needs a code change.
 # Since 2026-10-24 the daily AI agent (daily_agent.py) can also adjust
 # them, via tuning.json - priority: env var > tuning.json > defaults.
-# Weight rebalance (2026-11-24, verified by a read-only walk-forward on all
-# 805 graded rows, 60/40 chronological IS/OOS split, no look-ahead): the
-# source site COMPUTES its 21K price as global ounce x parallel-market
-# USD/EGP, so the local technical series carries the parallel-dollar
-# information global feeds cannot see. Per-group agreement with the real
-# non-flat 24h move: technical 61.5% vs consensus 55.2% vs news 53.7%
-# overall, and in the OOS window technical 71.7% vs consensus 59.0%. The
-# rebalanced set (45/25/10) plus the fx_mr group (0.20) improved OOS strict
-# accuracy 66.1% -> 70.2%, OOS direction accuracy 82.6% -> 94.3% and OOS
-# alarm precision 70.4% -> 77.8% vs the then-current tuning. Defaults below
-# match tuning.json; override via env vars without touching code.
+# v14 (walk-forward-verified redesign): the ACTIVE family is stale /
+# technical / consensus / news / macro_xasset. oz_mom24, fx_mr and gap_mr
+# stay computed and shadow-logged at 0.0 weight so their predictions.csv
+# columns keep populating (gap_mr is monitored live) without steering the
+# gauge. Weight calibration is frozen until 120 independent days exist.
+# Defaults below match tuning.json; override via env vars without code.
 def _weight(key, env_name, default):
     """Weight priority: env var (explicitly set) > tuning.json > default."""
     env = os.environ.get(env_name, "").strip()
     if env:
         try:
             v = float(env)
-            if v > 0:
+            if v >= 0:
                 return v
         except ValueError:
             pass
@@ -153,13 +151,14 @@ def _weight(key, env_name, default):
 
 
 WEIGHTS = {
-    "oz_mom24": _weight("oz_mom24", "WEIGHT_OZ_MOM24", 0.25),
-    "technical": _weight("technical", "WEIGHT_TECHNICAL", 0.22),
-    "consensus": _weight("consensus", "WEIGHT_CONSENSUS", 0.15),
-    "fx_mr": _weight("fx_mr", "WEIGHT_FX_MR", 0.15),
-    "gap_mr": _weight("gap_mr", "WEIGHT_GAP_MR", 0.08),
-    "macro_xasset": _weight("macro_xasset", "WEIGHT_MACRO_XASSET", 0.10),
-    "news": _weight("news", "WEIGHT_NEWS", 0.05),
+    "stale": _weight("stale", "WEIGHT_STALE", 0.10),
+    "technical": _weight("technical", "WEIGHT_TECHNICAL", 0.275),
+    "consensus": _weight("consensus", "WEIGHT_CONSENSUS", 0.275),
+    "news": _weight("news", "WEIGHT_NEWS", 0.20),
+    "macro_xasset": _weight("macro_xasset", "WEIGHT_MACRO_XASSET", 0.15),
+    "oz_mom24": _weight("oz_mom24", "WEIGHT_OZ_MOM24", 0.0),
+    "fx_mr": _weight("fx_mr", "WEIGHT_FX_MR", 0.0),
+    "gap_mr": _weight("gap_mr", "WEIGHT_GAP_MR", 0.0),
 }
 
 
@@ -179,10 +178,16 @@ def _clamp(v, lo, hi):
 
 UP_THRESHOLD = _threshold("up_threshold", "UP_THRESHOLD", 62, 55, 70)
 DOWN_THRESHOLD = _threshold("down_threshold", "DOWN_THRESHOLD", 35, 30, 45)
-if UP_THRESHOLD < DOWN_THRESHOLD + 10:   # sanity: keep a real FLAT band
+if UP_THRESHOLD < DOWN_THRESHOLD + 10:   # sanity: keep a real legacy band
     UP_THRESHOLD, DOWN_THRESHOLD = 62, 35
 NOTIFY_DELTA = 15.0                            # points vs previous run
 ACCURACY_WINDOW = 30                           # graded rows for the accuracy stat
+
+# v14 direction gate: the pre-shrink quantile threshold tau. UP when
+# final_s >= tau, DOWN when final_s <= -tau, NEUTRAL otherwise. Computed
+# per run from the predictions.csv raw_score history (median |raw_score|,
+# trailing 60 days); the module constant is only the cold-start default.
+DEFAULT_TAU = 0.12
 
 
 def _env_int(name, default):
@@ -222,12 +227,12 @@ TELEGRAM_DEFAULT_LANG = (os.environ.get("TELEGRAM_LANG", "en").strip().lower()
 
 # Gauge ladder: the gauge read as a price-o-meter. Each height the gauge
 # climbs to (or falls to) is translated into the 21K move that height has
-# meant. Rungs sit a fixed offset BEYOND the FLAT band edge (so the band
-# itself never rings: with the default band 35-62 the first rungs are 62/35),
-# follow the thresholds automatically, and each rings once per Cairo day on
-# the run it crosses (fresh), guarded by the anti-twitch confirmation rule
-# (LADDER_CONFIRM).
-LADDER_OFFSETS = (0, 7, 14, 22, 32)   # points beyond the FLAT band edge
+# meant. Rungs sit a fixed offset BEYOND the tau band edge (so the NEUTRAL
+# zone itself never rings), and each rings once per Cairo day on the run it
+# crosses (fresh), guarded by the anti-twitch confirmation rule
+# (LADDER_CONFIRM). v14: the display gauge is capped to [30, 70], so the
+# offsets stop at +/-14 - every rung stays reachable.
+LADDER_OFFSETS = (0, 7, 14)   # points beyond the tau band edge
 
 
 def _ladder(base, offsets, lo=2, hi=98):
@@ -243,7 +248,7 @@ LADDER_DOWN = _ladder(DOWN_THRESHOLD,
 # Rough by-design meaning of each height (next-day 21K move, %) until your
 # own log has enough samples (>=3) for the measured answer to take over.
 # LADDER_EST_PCT[i] pairs with LADDER_OFFSETS[i] (signed per side).
-LADDER_EST_PCT = (0.5, 0.9, 1.3, 1.8, 2.5)
+LADDER_EST_PCT = (0.5, 0.9, 1.3)
 # An alarm counts as "on target" in the report card when the real move
 # reached at least this fraction of the promised move, same direction.
 ALARM_HIT_FRACTION = 0.5
@@ -453,6 +458,122 @@ def oz_momentum_24h(csv_path=CSV_PATH, now=None):
         return result
 
 
+STALE_SIGMA_FLOOR = 0.002    # vol floor when the raw-gap history is thin
+STALE_MIN_SIGMA_SAMPLES = 5  # non-zero raw-gap observations for a real sigma
+STALE_FEED_STALE_HOURS = 3.0 # latest primary row older than this = dead feed
+STALE_SIGMA_DAYS = 60        # trailing window for the raw-gap stdev
+
+
+def stale_catchup(csv_path=CSV_PATH, now=None):
+    """stale group: self-gating Sagha catch-up gap signal in [-1, +1].
+
+    The Sagha site reprices 21K only when IT decides to; between reprices
+    the local quote sits still while the global ounce keeps moving. The
+    log-gap between the current ounce and the ounce anchor recorded at the
+    LAST reprice therefore predicts the direction (and rough size) of the
+    next local catch-up move:
+
+      stale_raw = log(oz_now / oz_at_last_reprice)
+
+    Self-gating: the moment the Sagha reprices (gold_21k_sell changes), the
+    anchor resets to the current ounce and stale_raw collapses to exactly
+    0.0 - right after a reprice the signal is neutral by construction.
+
+    Volatility-normalized: z = stale_raw / sigma, score = tanh(z / 2),
+    where sigma is the trailing-60-day stdev of non-zero stale_raw values
+    (floor 0.002 when history is thin).
+
+    Strict no look-ahead: only primary-source (gold-price-today.com) rows
+    with timestamp <= `now` are read (falling back to all rows only when
+    fewer than 2 primary rows exist). intl-spot-estimate rows price gold
+    at the official FX (~4% below Sagha) and would fake both a reprice and
+    an ounce step, so they are never used when primary rows exist.
+    Fail-soft: 0.0 when oz values are missing/<= 0 or the feed is more
+    than 3h stale. Never raises.
+    """
+    result = {"group": "stale", "score": 0.0, "weight": 1.0, "raw": 0.0,
+              "detail": "Sagha price history unavailable -> neutral"}
+    if not os.path.exists(csv_path):
+        return result
+    try:
+        with open(csv_path, newline="", encoding="utf-8") as fh:
+            rows = [r for r in csv.reader(fh) if r]
+        header = {name: i for i, name in enumerate(rows[0])}
+        ts_i = header.get("timestamp_utc", 0)
+        p_i, oz_i = header.get("gold_21k_sell"), header.get("ounce_usd")
+        if p_i is None or oz_i is None:
+            return result
+        now = now or datetime.now(timezone.utc)
+        src_i = header.get("source")
+        recs = []
+        for r in rows[1:]:
+            try:
+                ts = datetime.strptime(r[ts_i], "%Y-%m-%d %H:%M:%S") \
+                    .replace(tzinfo=timezone.utc)
+                price = float(r[p_i])
+                oz = float(r[oz_i])
+            except (ValueError, IndexError, TypeError):
+                continue
+            src = r[src_i] if src_i is not None and src_i < len(r) else ""
+            recs.append((ts, price, oz, src))
+        primary = [x for x in recs if x[3] == PRIMARY_SOURCE and x[0] <= now]
+        use = primary if len(primary) >= 2 else [x for x in recs if x[0] <= now]
+        if not use:
+            return result
+        use.sort(key=lambda x: x[0])
+
+        # Walk the series once: track the ounce anchor at every Sagha
+        # reprice and the raw log-gap at every row (also feeds sigma).
+        anchored = []                       # (ts, stale_raw)
+        anchor_oz, prev_price = None, None
+        for ts, price, oz, _src in use:
+            if prev_price is None or price != prev_price:
+                anchor_oz = oz              # Sagha repriced -> new anchor
+                prev_price = price
+            if price > 0 and oz > 0 and anchor_oz and anchor_oz > 0:
+                anchored.append((ts, math.log(oz / anchor_oz)))
+        if not anchored:
+            return result
+
+        cur_ts = use[-1][0]
+        oz_now, _p_now = use[-1][2], use[-1][1]
+        raw_now = anchored[-1][1]           # log(oz_now / anchor)
+        detail = f"ounce {oz_now:.2f} vs reprice anchor"
+        age_h = (now - cur_ts).total_seconds() / 3600.0
+        if oz_now <= 0 or not anchor_oz or anchor_oz <= 0:
+            raw_now = 0.0
+        elif age_h > STALE_FEED_STALE_HOURS:
+            raw_now = 0.0
+            detail = f"stale Sagha feed ({age_h:.1f}h old) -> neutral"
+        # trailing-60-day sigma over non-zero raw gaps strictly BEFORE the
+        # current row (no self-normalization)
+        cutoff = cur_ts - timedelta(days=STALE_SIGMA_DAYS)
+        hist = [v for ts, v in anchored
+                if ts < cur_ts and v != 0.0 and ts >= cutoff]
+        if len(hist) >= STALE_MIN_SIGMA_SAMPLES:
+            mean = sum(hist) / len(hist)
+            sigma = (sum((v - mean) ** 2 for v in hist) / len(hist)) ** 0.5
+        else:
+            sigma = STALE_SIGMA_FLOOR
+        sigma = max(sigma, STALE_SIGMA_FLOOR)
+        z = raw_now / sigma
+        score = math.tanh(z / 2.0)
+        if raw_now == 0.0 and "stale" not in detail:
+            detail = (f"{detail} {anchor_oz:.2f}: just repriced -> neutral"
+                      if anchor_oz else detail + " -> neutral")
+        else:
+            detail = (f"{detail} {anchor_oz:.2f} "
+                      f"(log gap {raw_now:+.4f}, z {z:+.2f})")
+        result["score"] = round(max(-1.0, min(1.0, score)), 3)
+        result["raw"] = round(raw_now, 5)
+        result["z"] = round(z, 3)
+        result["detail"] = detail
+        return result
+    except Exception as err:  # noqa: BLE001 - stale is fail-soft by design
+        result["detail"] = f"stale unavailable: {err}"
+        return result
+
+
 def parallel_gap_mean_reversion(pred_path=PRED_PATH, current_gap_pct=None,
                                 lookback_rows=168):
     """gap_mr group: 7-day rolling parallel-dollar gap Z-score mean-reversion.
@@ -492,91 +613,161 @@ def parallel_gap_mean_reversion(pred_path=PRED_PATH, current_gap_pct=None,
         return result
 
 
-def _fx_chg_24h_at(now, csv_path=CSV_PATH):
-    """Raw 24h USD/EGP % change as of `now` (regime hysteresis helper).
+SPREAD_SHRINK_DAYS = 30      # trailing window for the median Sagha spread
+SPREAD_MIN_ROWS = 5          # fewer valid spreads than this -> k stays 1.0
+SPREAD_OPEN_START, SPREAD_OPEN_END = 8, 22   # Sagha active hours in UTC
 
-    Mirrors fx_mean_reversion()'s quote selection (latest quote <= now,
-    prior quote nearest cur_ts-24h, source-preferred) but without its
-    neutral gates, so the raw number is always available for the 2-run
-    fx_stress confirmation. None when no usable quote pair exists.
+
+def sagha_spread_shrink(csv_path=CSV_PATH, now=None):
+    """Sagha bid/ask spread shrink factor k in (0, 1] for the v14 merge.
+
+    A stretched buy/sell spread marks a stressed, one-sided tape where the
+    local trend signal deserves less trust, so the merged raw score is
+    shrunk by k = min(1.0, med_spread / spread_now):
+
+      - spread     = (gold_21k_sell - gold_21k_buy) / gold_21k_sell
+      - spread_now = the latest OPEN-HOURS (08:00-22:59 UTC) valid spread
+        from primary-source rows over the trailing 30 days
+      - med_spread = 30-day median of the valid spreads
+
+    Rows with spread <= 0 (0.00% = sell == buy) are scrape artifacts and
+    are treated as missing. Defaults: k = 1.0 (no shrink) when the latest
+    open-hours spread is missing/invalid, when fewer than 5 valid spread
+    rows exist in the window, or when med_spread <= 0. Never raises.
     """
+    result = {"spread_k": 1.0, "spread_now": None, "med_spread": None,
+              "n": 0}
+    if not os.path.exists(csv_path):
+        return result
     try:
         with open(csv_path, newline="", encoding="utf-8") as fh:
             rows = [r for r in csv.reader(fh) if r]
         header = {name: i for i, name in enumerate(rows[0])}
-        ts_i, fx_i = header.get("timestamp_utc", 0), header.get("usd_egp")
-        if fx_i is None:
-            return None
+        ts_i = header.get("timestamp_utc", 0)
+        sell_i, buy_i = header.get("gold_21k_sell"), header.get("gold_21k_buy")
+        if sell_i is None or buy_i is None:
+            return result
+        now = now or datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=SPREAD_SHRINK_DAYS)
         src_i = header.get("source")
-        triples = []
+        valid = []                       # (ts, spread, hour) spread > 0
         for r in rows[1:]:
             try:
                 ts = datetime.strptime(r[ts_i], "%Y-%m-%d %H:%M:%S") \
                     .replace(tzinfo=timezone.utc)
-                fx = float(r[fx_i])
+                sell = float(r[sell_i])
+                buy = float(r[buy_i])
             except (ValueError, IndexError, TypeError):
                 continue
+            if not (ts <= now and ts >= cutoff) or sell <= 0:
+                continue
             src = r[src_i] if src_i is not None and src_i < len(r) else ""
-            if ts <= now and fx > 0:
-                triples.append((ts, fx, src))
-        quotes = [(ts, fx) for ts, fx, _ in _prefer_primary(triples)]
-        if not quotes:
-            return None
-        cur_ts, cur = max(quotes, key=lambda x: x[0])
-        target = cur_ts - timedelta(hours=24)
-        prior, best_d = None, None
-        for ts, fx in quotes:
-            d = abs((ts - target).total_seconds())
-            if d <= 2.0 * 3600 and (best_d is None or d < best_d):
-                prior, best_d = fx, d
-        if prior is None or not prior:
-            return None
-        return (cur - prior) / prior * 100.0
-    except Exception:  # noqa: BLE001 - hysteresis hint only, never fatal
-        return None
+            if src != PRIMARY_SOURCE:
+                continue
+            spread = (sell - buy) / sell
+            if spread > 0:
+                valid.append((ts, spread, ts.hour))
+        result["n"] = len(valid)
+        if len(valid) < SPREAD_MIN_ROWS:
+            return result                # thin history -> no shrink
+        ordered = sorted(v for _, v, _ in valid)
+        m = len(ordered)
+        med = (ordered[m // 2] if m % 2
+               else (ordered[m // 2 - 1] + ordered[m // 2]) / 2.0)
+        if med <= 0:
+            return result
+        # latest open-hours valid spread: a 0.00% newest row is an artifact
+        # and means "spread unknown" -> no shrink (k = 1.0)
+        spread_now = next((s for ts, s, h in reversed(valid)
+                           if SPREAD_OPEN_START <= h <= SPREAD_OPEN_END), None)
+        if not spread_now or spread_now <= 0:
+            return result
+        result["spread_now"] = round(spread_now * 100.0, 3)
+        result["med_spread"] = round(med * 100.0, 3)
+        result["spread_k"] = round(min(1.0, med / spread_now), 4)
+        return result
+    except Exception:  # noqa: BLE001 - shrink is fail-soft by design
+        return result
 
 
-def _gap_z_at(target, pred_path=PRED_PATH, lookback_rows=168):
-    """Parallel-gap Z-score as of the row closest to `target` time.
+def dynamic_threshold_tau(pred_path=PRED_PATH, lookback_days=60,
+                          min_rows=30, default_tau=DEFAULT_TAU, now=None):
+    """Pre-shrink quantile threshold tau = median |raw_score| (v14 gate).
 
-    Reads predictions.csv gap history (strictly at-or-before `target`)
-    and scores the closest row's gap against the 7d baseline built from
-    the rows before it - mirroring parallel_gap_mean_reversion(). None
-    when the history is too thin.
+    Direction calls compare the SHRUNK final score against tau, but tau
+    itself is measured on PRE-SHRINK raw_score values logged by previous
+    runs (all rows incl. NEUTRAL), so the spread/event shrink cannot
+    ratchet tau downward over time (shrunken calls land NEUTRAL instead of
+    inflating the threshold). Trailing `lookback_days` window, expanding
+    to all history when fewer days exist; falls back to `default_tau`
+    (0.12) when fewer than `min_rows` valid raw_score rows exist.
     """
+    if not os.path.exists(pred_path):
+        return default_tau
     try:
-        gaps = []
         with open(pred_path, newline="", encoding="utf-8") as fh:
-            for r in csv.DictReader(fh):
-                ts = r.get("timestamp_utc", "")
-                v = r.get("parallel_gap_pct", "")
-                if v == "" or not ts:
-                    continue
-                try:
-                    ts_dt = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") \
-                        .replace(tzinfo=timezone.utc)
-                except ValueError:
-                    continue
-                if ts_dt <= target:
-                    gaps.append((ts_dt, float(v)))
-        if len(gaps) < 25:
-            return None
-        ts_dt, cur = gaps[-1]           # closest row at-or-before target
-        hist = [g for _, g in gaps[:-1]][-lookback_rows:]
-        if len(hist) < 24:
-            return None
-        mean = sum(hist) / len(hist)
-        var = sum((x - mean) ** 2 for x in hist) / len(hist)
-        sd = max(var ** 0.5, 0.25)
-        return (cur - mean) / sd
-    except Exception:  # noqa: BLE001
-        return None
+            rows = [r for r in csv.reader(fh) if r]
+        if len(rows) < 2:
+            return default_tau
+        header = {name: i for i, name in enumerate(rows[0])}
+        raw_i, ts_i = header.get("raw_score"), header.get("timestamp_utc", 0)
+        if raw_i is None:
+            return default_tau
+        now = now or datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=lookback_days)
+        recent, older = [], []
+        for r in rows[1:]:
+            if raw_i >= len(r) or not r[raw_i]:
+                continue
+            try:
+                v = abs(float(r[raw_i]))
+            except ValueError:
+                continue
+            try:
+                ts = datetime.strptime(r[ts_i], "%Y-%m-%d %H:%M:%S") \
+                    .replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            (recent if ts >= cutoff else older).append(v)
+
+        def _median(vals):
+            vals = sorted(vals)
+            m = len(vals)
+            if m % 2:
+                return vals[m // 2]
+            return (vals[m // 2 - 1] + vals[m // 2]) / 2.0
+
+        window = recent if len(recent) >= min_rows else (recent + older)
+        if len(window) < min_rows:
+            return default_tau
+        return round(_median(window), 4)
+    except Exception:  # noqa: BLE001 - tau is fail-soft by design
+        return default_tau
+
+
+def direction_call(final_s, tau):
+    """v14 direction: UP / DOWN / NEUTRAL (never FLAT), gated by tau."""
+    if final_s >= tau:
+        return "UP"
+    if final_s <= -tau:
+        return "DOWN"
+    return "NEUTRAL"
+
+
+def display_pct(final_s):
+    """Display-only gauge percentage, capped to [30, 70]. Decisions (the
+    UP/DOWN/NEUTRAL call) never use this - they use final_s vs tau."""
+    return round(max(30.0, min(70.0, 50.0 + 50.0 * final_s)))
 
 
 def collect_signals(current_gap_pct=None):
-    """Run all seven v13 signal groups; skip (don't crash) any that fail."""
+    """Run all v14 signal groups; skip (don't crash) any that fail.
+
+    stale is the active self-gating catch-up signal; oz_mom24 / fx_mr /
+    gap_mr stay computed for shadow logging (0.0 weight in the merge)."""
     groups = []
     for name, fn in (
+        ("stale", lambda: stale_catchup(CSV_PATH)),
         ("oz_mom24", lambda: oz_momentum_24h(CSV_PATH)),
         ("technical", lambda: technical.compute_score(CSV_PATH)),
         ("consensus", lambda: consensus.fetch_consensus()),
@@ -613,22 +804,9 @@ def merge(groups, weight_map=None):
     return sum(eff.get(g["group"], 0.0) * g["score"] for g in groups)
 
 
-# Raw-bias dampener: Monday and Cairo 08:00-11:59 runs historically
-# underperform (strict accuracy 47.0% / 51.5% vs 59.2% otherwise, all 805
-# graded rows), so their raw merged bias is scaled toward neutral. Verified
-# in the same walk-forward as the weights (OOS direction 91.5% -> 92.5%,
-# IS direction 66.9% -> 69.5%, alarm precision up in both windows).
-BIAS_DAMPENER = _env_float("BIAS_DAMPENER", 0.65)
-
-
-def dampen_raw_bias(bias, dt=None):
-    """Scale the raw merged bias during weak windows; 1.0 disables."""
-    if BIAS_DAMPENER >= 1.0:
-        return bias
-    dt = dt or cairo_now()
-    if dt.strftime("%a") == "Mon" or 8 <= dt.hour < 12:
-        return bias * BIAS_DAMPENER
-    return bias
+# v14: the Monday / Cairo-morning 0.65 raw-bias dampener was REMOVED.
+# Its job is now done structurally by the spread shrink (k), the event
+# shrink (0.5 within +/-2h of tier-1 events) and the quantile tau gate.
 
 
 def confidence_label(groups):
@@ -674,7 +852,17 @@ def _main_price_series():
 
 
 def grade_pending():
-    """Fill price_24h_later / predicted_correct for rows older than 24h."""
+    """Fill price_24h_later / predicted_correct for rows older than 24h.
+
+    v14 grading:
+      - UP calls grade by the SIGN of the 24h move (move_pct > 0), DOWN
+        calls by move_pct < 0 - never against today's tuning.json values.
+      - NEUTRAL rows (v14) are graded for bookkeeping (price_24h_later and
+        graded_at_utc filled) but keep predicted_correct EMPTY so the
+        directional precision is computed exclusively on UP/DOWN calls.
+      - Historical FLAT rows (pre-v14) keep the v13 rule: a FLAT call is
+        correct only when the price stayed within the +/-0.1% dead zone.
+    """
     if not (os.path.exists(PRED_PATH) and os.path.exists(CSV_PATH)):
         return None
     series = _main_price_series()
@@ -709,22 +897,23 @@ def grade_pending():
         move_pct = (future - called) / called * 100.0
         # Grade against the direction ACTUALLY LOGGED when the call was
         # made, never against today's tuning.json thresholds (they drift
-        # via the daily agent) and never via pct > 50 (which mishandled
-        # pct == 50 and made every FLAT call a de-facto DOWN call).
+        # via the daily agent) and never via pct > 50.
         logged_dir = ((r[col["direction"]] or "").strip().upper()
                       if col["direction"] < len(r) else "")
-        if logged_dir not in ("UP", "DOWN", "FLAT"):
+        if logged_dir not in ("UP", "DOWN", "NEUTRAL", "FLAT"):
             logged_dir = ("UP" if pct > 50.0
-                          else "DOWN" if pct < 50.0 else "FLAT")
-        actual = "up" if move_pct > 0.1 else ("down" if move_pct < -0.1 else "flat")
-        if actual == "flat":
-            correct = logged_dir == "FLAT"
-        else:
-            correct = ((logged_dir == "UP" and move_pct > 0)
-                       or (logged_dir == "DOWN" and move_pct < 0))
+                          else "DOWN" if pct < 50.0 else "NEUTRAL")
         r[col["price_24h_later"]] = f"{future:.0f}"
-        r[col["predicted_correct"]] = "1" if correct else "0"
         r[col["graded_at_utc"]] = now_utc_str()
+        if logged_dir in ("UP", "DOWN"):
+            correct = move_pct > 0 if logged_dir == "UP" else move_pct < 0
+            r[col["predicted_correct"]] = "1" if correct else "0"
+        elif logged_dir == "FLAT":
+            # legacy pre-v14 rows: FLAT is correct only inside the dead zone
+            correct = abs(move_pct) <= 0.1
+            r[col["predicted_correct"]] = "1" if correct else "0"
+        else:                       # NEUTRAL: logged for bookkeeping only
+            r[col["predicted_correct"]] = ""
         changed = True
     if changed:
         with open(PRED_PATH, "w", newline="", encoding="utf-8") as fh:
@@ -733,11 +922,13 @@ def grade_pending():
 
 
 def _accuracy():
-    """Rolling accuracy over the last ACCURACY_WINDOW graded rows.
+    """Rolling accuracy over the last ACCURACY_WINDOW SCORABLE graded rows.
 
     Returns both scores:
       strict    - the existing rule (direction AND landing window matter)
       direction - among UP/DOWN calls only: did the price move that way at all
+    NEUTRAL rows keep predicted_correct empty and are excluded from BOTH
+    scores (directional precision is UP/DOWN-only in v14).
     """
     if not os.path.exists(PRED_PATH):
         return None
@@ -746,13 +937,16 @@ def _accuracy():
     if len(rows) < 2:
         return None
     col = {name: i for i, name in enumerate(rows[0])}
-    graded = [r for r in rows[1:] if col["graded_at_utc"] < len(r) and r[col["graded_at_utc"]]]
+    graded = [r for r in rows[1:]
+              if col["graded_at_utc"] < len(r) and r[col["graded_at_utc"]]
+              and col["predicted_correct"] < len(r)
+              and r[col["predicted_correct"]] in ("0", "1")]
     recent = graded[-ACCURACY_WINDOW:]
     if not recent:
         return None
     hits = sum(1 for r in recent if r[col["predicted_correct"]] == "1")
     out = {"hits": hits, "n": len(recent), "pct": round(100.0 * hits / len(recent))}
-    # direction-only score over non-FLAT calls (price move vs called side)
+    # direction-only score over non-NEUTRAL calls (price move vs called side)
     d_hits = d_n = 0
     for r in recent:
         direction = col["direction"] < len(r) and r[col["direction"]]
@@ -968,7 +1162,8 @@ TRANSLATIONS = {
                   "ar": "- المحلي مقابل العالمي (7 أيام): 21ك {a:+.2f}% | الأوقية {b:+.2f}% | الفارق {s:+.2f} نقطة"},
     "dir_UP": {"en": "UP", "ar": "صاعد"},
     "dir_DOWN": {"en": "DOWN", "ar": "هابط"},
-    "dir_FLAT": {"en": "FLAT", "ar": "مستقر"},
+    "dir_NEUTRAL": {"en": "NEUTRAL", "ar": "محايد"},
+    "dir_FLAT": {"en": "FLAT", "ar": "مستقر"},   # legacy pre-v14 rows only
     "conf_strong": {"en": "strong", "ar": "قوية"},
     "conf_moderate": {"en": "moderate", "ar": "متوسطة"},
     "conf_low": {"en": "low", "ar": "ضعيفة"},
@@ -1079,7 +1274,8 @@ def _grading_line(col, rows, want, lang="en"):
     """want = set of UTC-date prefixes (or a single string) for graded rows."""
     prefixes = {want} if isinstance(want, str) else want
     graded = [r for r in rows
-              if (_val(r, col, "graded_at_utc") or "")[:10] in prefixes]
+              if (_val(r, col, "graded_at_utc") or "")[:10] in prefixes
+              and (_val(r, col, "predicted_correct") or "") in ("0", "1")]
     if graded:
         ok = sum(1 for r in graded if _val(r, col, "predicted_correct") == "1")
         return T(lang, "dg_grading", ok=ok, n=len(graded))
@@ -1169,7 +1365,8 @@ def build_monthly_digest(lang="en"):
     if mv:
         out.append(mv)
     graded = [r for r in rows
-              if (_val(r, col, "graded_at_utc") or "").startswith(ym)]
+              if (_val(r, col, "graded_at_utc") or "").startswith(ym)
+              and (_val(r, col, "predicted_correct") or "") in ("0", "1")]
     if graded:
         ok = sum(1 for r in graded if _val(r, col, "predicted_correct") == "1")
         out.append(T(lang, "dg_grading", ok=ok, n=len(graded)))
@@ -1608,10 +1805,11 @@ def render_milestone(res, lang="en"):
 # v13 Clean Bilingual Telegram Message Formatter (21K + 18K + Feature Weights)
 # --------------------------------------------------------------------------- #
 FEATURE_NAMES = {
+    "stale":        ("Stale Catch-Up",     "فجوة الصاغة"),
     "oz_mom24":     ("Global XAU 24h",     "زخم الأوقية 24س"),
     "technical":    ("Active Tech 21K",    "التحليل الفني النشط"),
     "consensus":    ("Global MTF Trend",   "الإجماع العالمي (1س/4س/يومي)"),
-    "macro_xasset": ("Macro & Gold Stocks","الماكرو وأسهم الذهب"),
+    "macro_xasset": ("DXY & US10Y",        "الدولار والعائد الأمريكي"),
     "fx_mr":        ("Sagha FX Reversion", "ارتداد دولار الصاغة"),
     "gap_mr":       ("Parallel Gap Z",     "فجوة الدولار الموازي"),
     "news":         ("News Sentiment",     "معنويات الأخبار"),
@@ -1774,42 +1972,25 @@ def main():
         return 1
 
     prev = read_last_row(PRED_PATH)
-    fx_g = next((g for g in groups if g["group"] == "fx_mr"), {})
-    gap_g = next((g for g in groups if g["group"] == "gap_mr"), {})
-    # 2-run fx_stress confirmation: did the PREVIOUS run itself sit in a
-    # stress-level condition (|24h FX| >= 0.6 or |gap Z| >= 1.5)?  This is
-    # the "enter" half of the hysteresis; "stay" is prev_regime == fx_stress.
-    prev_fx_stress = False
-    if prev and prev.get("timestamp_utc"):
-        try:
-            prev_ts = datetime.strptime(prev["timestamp_utc"],
-                                        "%Y-%m-%d %H:%M:%S") \
-                .replace(tzinfo=timezone.utc)
-            age_h = (datetime.now(timezone.utc) - prev_ts).total_seconds() / 3600.0
-            if age_h < 48:          # only confirm against a fresh predecessor
-                prev_fx_abs = abs(_fx_chg_24h_at(prev_ts) or 0.0)
-                prev_gz_abs = abs(_gap_z_at(prev_ts) or 0.0)
-                prev_fx_stress = prev_fx_abs >= 0.6 or prev_gz_abs >= 1.5
-        except ValueError:
-            prev_fx_stress = False
+    # v14: ONE merged score, TWO shrink factors, ONE quantile gate.
+    # No fx_stress hysteresis (no such regime any more) and no Monday/
+    # morning dampener - the spread shrink and the event shrink do that
+    # job structurally.
     regime_info = regime_engine.select_regime(
         now_utc=datetime.now(timezone.utc),
-        fx_chg_24h=fx_g.get("chg_24h"),
-        gap_z=gap_g.get("z"),
-        prev_regime=(prev or {}).get("regime"),
         base_up=UP_THRESHOLD,
         base_down=DOWN_THRESHOLD,
-        calibrated_weights=WEIGHTS,
-        prev_fx_stress=prev_fx_stress,
     )
     active_weights = regime_info["weights"]
     eff_w = effective_weights(groups, weight_map=active_weights)
-    final_score = merge(groups, weight_map=active_weights)
-    final_score = dampen_raw_bias(final_score)
-    pct = round(max(2.0, min(98.0, 50.0 + 50.0 * final_score)))
-    up_th = regime_info["up_threshold"]
-    dn_th = regime_info["down_threshold"]
-    direction = "UP" if pct >= up_th else ("DOWN" if pct <= dn_th else "FLAT")
+    raw_s = merge(groups, weight_map=active_weights)   # pre-shrink, unclipped
+    tau = dynamic_threshold_tau(PRED_PATH)
+    spread = sagha_spread_shrink(CSV_PATH)
+    spread_k = spread["spread_k"]
+    event_shrink = regime_info.get("event_shrink", 1.0)
+    final_s = raw_s * spread_k * event_shrink
+    direction = direction_call(final_s, tau)           # UP / DOWN / NEUTRAL
+    pct = display_pct(final_s)                         # display-only, 30-70
     conf = confidence_label(groups)
 
     if args.dry_run:
@@ -1838,11 +2019,15 @@ def main():
             current_21k = g["indicators"].get("last")
 
     # ---- alarms: FRESH (current run counts) + anti-twitch + milestone ----
+    # v14 rungs derive from the ACTIVE tau band edges (display 50 +/- 50*tau),
+    # so a NEUTRAL gauge (inside the tau band) can never ring an UP/DOWN rung.
+    tau_up_edge = int(round(50.0 + 50.0 * tau))
+    tau_dn_edge = int(round(50.0 - 50.0 * tau))
     try:
         alarm_res = detect_gauge_alarm(
             pct, current_21k, persist=not args.dry_run,
-            up_th=regime_info["up_threshold"],
-            dn_th=regime_info["down_threshold"])
+            up_th=tau_up_edge,
+            dn_th=tau_dn_edge)
     except Exception as err:  # noqa: BLE001
         print(f"  [ladder] check failed: {err}", file=sys.stderr)
         alarm_res = None
@@ -1920,6 +2105,9 @@ def main():
     if args.json:
         print(json.dumps({"pct": pct, "direction": direction, "confidence": conf,
                           "regime": regime_info["regime"],
+                          "raw_score": round(raw_s, 4), "tau": tau,
+                          "spread_k": spread_k, "event_shrink": event_shrink,
+                          "final_score": round(final_s, 4),
                           "effective_weights": {k: round(v, 4) for k, v in eff_w.items()},
                           "karats": karats,
                           "groups": groups, "accuracy": accuracy}, ensure_ascii=False))
@@ -1939,7 +2127,10 @@ def main():
         "oz_mom24": next((f"{g['score']:.3f}" for g in groups if g["group"] == "oz_mom24"), ""),
         "gap_mr": next((f"{g['score']:.3f}" for g in groups if g["group"] == "gap_mr"), ""),
         "macro_xasset": next((f"{g['score']:.3f}" for g in groups if g["group"] == "macro_xasset"), ""),
+        "stale": next((f"{g['score']:.3f}" for g in groups if g["group"] == "stale"), ""),
         "regime": regime_info["regime"],
+        "spread_k": f"{spread_k:.3f}",
+        "raw_score": f"{raw_s:+.4f}",
         "price_21k": current_21k if current_21k else "",
         "global_xauusd": (f"{global_close:.2f}" if isinstance(global_close, (int, float)) else ""),
         "local_chg_7d": (f"{local_7d:+.3f}" if isinstance(local_7d, (int, float)) else ""),

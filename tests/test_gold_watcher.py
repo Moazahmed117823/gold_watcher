@@ -160,63 +160,74 @@ class FxMrSignalTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# Dampener + thresholds / FLAT band
+# v14 direction mapping: tau gate, display cap, no dampener
 # --------------------------------------------------------------------------- #
-class DampenerAndThresholdTests(unittest.TestCase):
+class DirectionMappingTests(unittest.TestCase):
+    """v14: direction = UP (final_s >= tau) / DOWN (final_s <= -tau) /
+    NEUTRAL, never FLAT. The gauge percentage is display-only and capped
+    to [30, 70]; the Monday/morning dampener was removed entirely."""
+
     def setUp(self):
         _force_default_thresholds(self)
 
-    def test_dampener_on_monday_any_hour(self):
-        for hour in (3, 10, 22):
-            dt = datetime(2026, 11, 30, hour, 0)   # 2026-11-30 is a Monday
-            self.assertAlmostEqual(predictor.dampen_raw_bias(0.8, dt=dt),
-                                   0.8 * predictor.BIAS_DAMPENER)
+    def test_dampener_removed(self):
+        self.assertFalse(hasattr(predictor, "dampen_raw_bias"))
+        self.assertFalse(hasattr(predictor, "BIAS_DAMPENER"))
 
-    def test_dampener_on_cairo_morning_hours(self):
-        for day, hour in ((24, 8), (25, 9), (26, 11)):  # Tue/Wed/Thu 08-11
-            dt = datetime(2026, 11, day, hour, 30)
-            self.assertAlmostEqual(predictor.dampen_raw_bias(0.8, dt=dt),
-                                   0.8 * predictor.BIAS_DAMPENER)
+    def test_direction_call_tau_gate(self):
+        tau = 0.12
+        self.assertEqual(predictor.direction_call(0.13, tau), "UP")
+        self.assertEqual(predictor.direction_call(0.12, tau), "UP")   # >= tau
+        self.assertEqual(predictor.direction_call(-0.13, tau), "DOWN")
+        self.assertEqual(predictor.direction_call(-0.12, tau), "DOWN")  # <= -tau
+        for s in (-0.119, -0.05, 0.0, 0.05, 0.119):
+            self.assertEqual(predictor.direction_call(s, tau), "NEUTRAL", s)
 
-    def test_no_dampener_otherwise(self):
-        for day, hour in ((24, 12), (24, 14), (25, 7), (26, 23)):
-            dt = datetime(2026, 11, day, hour, 0)
-            self.assertEqual(predictor.dampen_raw_bias(0.8, dt=dt), 0.8)
+    def test_direction_call_never_emits_flat(self):
+        for s in (-1.0, -0.5, -0.12, 0, 0.12, 0.5, 1.0):
+            self.assertIn(predictor.direction_call(s, 0.12),
+                          ("UP", "DOWN", "NEUTRAL"))
 
-    def test_morning_boundary_0800_and_1159(self):
-        on1 = datetime(2026, 11, 24, 8, 0)     # exactly 08:00 -> dampened
-        on2 = datetime(2026, 11, 24, 11, 59)   # 11:59 -> dampened
-        off = datetime(2026, 11, 24, 12, 0)    # 12:00 -> not
-        self.assertAlmostEqual(predictor.dampen_raw_bias(1.0, dt=on1),
-                               predictor.BIAS_DAMPENER)
-        self.assertAlmostEqual(predictor.dampen_raw_bias(1.0, dt=on2),
-                               predictor.BIAS_DAMPENER)
-        self.assertEqual(predictor.dampen_raw_bias(1.0, dt=off), 1.0)
+    def test_display_pct_capped_30_70(self):
+        self.assertEqual(predictor.display_pct(1.0), 70)
+        self.assertEqual(predictor.display_pct(-1.0), 30)
+        self.assertEqual(predictor.display_pct(0.0), 50)
+        self.assertEqual(predictor.display_pct(0.2), 60)
+        self.assertEqual(predictor.display_pct(-0.2), 40)
 
-    def test_thresholds_are_62_35(self):
+    def test_display_cap_does_not_alter_decisions(self):
+        for s in (-1.0, -0.5, -0.13, 0.0, 0.13, 0.5, 1.0):
+            pct = predictor.display_pct(s)
+            self.assertTrue(30 <= pct <= 70, f"pct {pct} outside 30-70")
+            # the call still comes from final_s vs tau, never from pct
+            self.assertEqual(predictor.direction_call(s, 0.12),
+                             "UP" if s >= 0.12 else
+                             "DOWN" if s <= -0.12 else "NEUTRAL")
+
+    def test_default_tau_is_0_12(self):
+        self.assertEqual(predictor.DEFAULT_TAU, 0.12)
+        tmp = tempfile.mkdtemp(prefix="gw_tau_missing_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        self.assertEqual(
+            predictor.dynamic_threshold_tau(os.path.join(tmp, "nope.csv")),
+            0.12)
+
+    def test_ladder_derives_from_thresholds(self):
+        self.assertEqual(predictor.LADDER_UP, (62, 69, 76))
+        self.assertEqual(predictor.LADDER_DOWN, (35, 28, 21))
+
+    def test_legacy_band_defaults_pinned(self):
+        # the fallback alarm band rails stay at 62/35
         self.assertEqual(predictor.UP_THRESHOLD, 62)
         self.assertEqual(predictor.DOWN_THRESHOLD, 35)
 
-    def test_ladder_derives_from_thresholds(self):
-        self.assertEqual(predictor.LADDER_UP, (62, 69, 76, 84, 94))
-        self.assertEqual(predictor.LADDER_DOWN, (35, 28, 21, 13, 3))
-
-    def test_scores_36_to_61_are_flat(self):
-        for pct in range(36, 62):
-            up = pct >= predictor.UP_THRESHOLD
-            down = pct <= predictor.DOWN_THRESHOLD
-            self.assertFalse(up, f"{pct} wrongly UP")
-            self.assertFalse(down, f"{pct} wrongly DOWN")
-
-    def test_band_edges_call_directions(self):
-        self.assertEqual("UP" if 62 >= predictor.UP_THRESHOLD else "FLAT",
-                         "UP")
-        self.assertEqual("DOWN" if 35 <= predictor.DOWN_THRESHOLD else "FLAT",
-                         "DOWN")
-
 
 class GaugeAlarmBandTests(unittest.TestCase):
-    """FLAT-band runs must never ring; rung crossings behave as designed."""
+    """v14: rungs derive from the ACTIVE tau band edges (50 +/- 50*tau).
+    With the default tau 0.12 the edges are 56/44; up rungs (56, 63, 70),
+    down rungs (44, 37, 30). A NEUTRAL-zone gauge must never ring."""
+
+    TAU_UP, TAU_DN = 56, 44          # display edges for tau = 0.12
 
     def setUp(self):
         _force_default_thresholds(self)
@@ -243,7 +254,7 @@ class GaugeAlarmBandTests(unittest.TestCase):
             csv.DictWriter(fh, fieldnames=predictor.PRED_HEADER).writerow({
                 "timestamp_utc": _ts(cairo - timedelta(hours=3)),
                 "timestamp_cairo": _ts(cairo),
-                "final_pct": pct, "direction": "FLAT",
+                "final_pct": pct, "direction": "NEUTRAL",
                 "price_21k": "6300"})
         return cairo
 
@@ -252,38 +263,43 @@ class GaugeAlarmBandTests(unittest.TestCase):
         with open(predictor.PRED_PATH, newline="", encoding="utf-8") as fh:
             return [r for r in csv.reader(fh) if r][1:]
 
-    def test_flat_band_never_rings(self):
-        self._add_run(59)
-        self.assertIsNone(predictor.detect_gauge_alarm(59, 6300,
-                                                       persist=False))
-        self._add_run(59)
-        self.assertIsNone(predictor.detect_gauge_alarm(61, 6300,
-                                                       persist=False))
-        self._add_run(61)
-        self.assertIsNone(predictor.detect_gauge_alarm(36, 6300,
-                                                       persist=False))
+    def test_neutral_zone_never_rings(self):
+        self._add_run(50)
+        self.assertIsNone(predictor.detect_gauge_alarm(
+            50, 6300, persist=False, up_th=self.TAU_UP, dn_th=self.TAU_DN))
+        self._add_run(50)
+        self.assertIsNone(predictor.detect_gauge_alarm(
+            55, 6300, persist=False, up_th=self.TAU_UP, dn_th=self.TAU_DN))
+        self._add_run(55)
+        self.assertIsNone(predictor.detect_gauge_alarm(
+            45, 6300, persist=False, up_th=self.TAU_UP, dn_th=self.TAU_DN))
 
-    def test_held_above_band_rings_first_up_rung(self):
-        self._add_run(59)
-        self.assertIsNone(predictor.detect_gauge_alarm(63, 6300,
-                                                       persist=False))
-        self._add_run(63)   # fresh crossing but below confirm -> quiet
-        res = predictor.detect_gauge_alarm(64, 6300, persist=False)
+    def test_up_crossing_rings_first_up_rung(self):
+        self._add_run(50)
+        res = predictor.detect_gauge_alarm(58, 6300, persist=False,
+                                           up_th=self.TAU_UP, dn_th=self.TAU_DN)
         self.assertIsNotNone(res)
         self.assertEqual(res["side"], "up")
-        self.assertEqual(res["rung"], 62)
+        self.assertEqual(res["rung"], 56)
         self.assertEqual(res["est_pct"], 0.5)
 
     def test_down_crossing_rings_first_down_rung(self):
-        self._add_run(37)
-        self.assertIsNone(predictor.detect_gauge_alarm(37, 6300,
-                                                       persist=False))
-        self._add_run(37)
-        res = predictor.detect_gauge_alarm(33, 6300, persist=False)
+        self._add_run(50)
+        res = predictor.detect_gauge_alarm(42, 6300, persist=False,
+                                           up_th=self.TAU_UP, dn_th=self.TAU_DN)
         self.assertIsNotNone(res)
         self.assertEqual(res["side"], "down")
-        self.assertEqual(res["rung"], 35)
+        self.assertEqual(res["rung"], 44)
         self.assertEqual(res["est_pct"], -0.5)
+
+    def test_all_rungs_reachable_under_display_cap(self):
+        up = predictor._ladder(self.TAU_UP, predictor.LADDER_OFFSETS)
+        dn = predictor._ladder(self.TAU_DN,
+                               tuple(-o for o in predictor.LADDER_OFFSETS))
+        self.assertEqual(up, (56, 63, 70))
+        self.assertEqual(dn, (44, 37, 30))
+        self.assertTrue(all(r <= 70 for r in up))
+        self.assertTrue(all(r >= 30 for r in dn))
 
 
 # --------------------------------------------------------------------------- #
@@ -300,41 +316,51 @@ class MergeAndMigrationTests(unittest.TestCase):
         self.assertAlmostEqual(predictor.merge(groups), expect, places=9)
 
     def test_neutral_fx_group_still_counts(self):
-        # quiet FX (score 0.0) damps the merged bias toward 50 - verified
-        # behaviour from the walk-forward (config M)
+        # legacy v12 behaviour kept as a pure-merge property: a group whose
+        # weight-map entry is 0 contributes nothing but stays in the report
         groups = [{"group": "technical", "score": 1.0, "weight": 1.0},
-                  {"group": "fx_mr", "score": 0.0, "weight": 1.0}]
-        w = predictor.WEIGHTS
-        expect = w["technical"] / (w["technical"] + w["fx_mr"])
-        self.assertAlmostEqual(predictor.merge(groups), expect, places=9)
+                  {"group": "fx_mr", "score": 0.0, "weight": 0.0}]
+        self.assertAlmostEqual(predictor.merge(groups), 1.0, places=9)
 
-    def test_weights_sum_and_fx_present(self):
-        self.assertIn("fx_mr", predictor.WEIGHTS)
+    def test_weights_v14_family(self):
+        self.assertIn("stale", predictor.WEIGHTS)
         self.assertAlmostEqual(sum(predictor.WEIGHTS.values()), 1.0, places=6)
+        # shadow groups stay present at weight 0.0 (still computed + logged)
+        for g in ("oz_mom24", "fx_mr", "gap_mr"):
+            self.assertIn(g, predictor.WEIGHTS)
+            self.assertEqual(predictor.WEIGHTS[g], 0.0)
+
+    def test_shadow_groups_contribute_nothing_to_merge(self):
+        groups = [{"group": "technical", "score": 1.0, "weight": 1.0},
+                  {"group": "fx_mr", "score": 1.0, "weight": 1.0},
+                  {"group": "gap_mr", "score": -1.0, "weight": 1.0}]
+        # fx_mr / gap_mr carry 0.0 weight in the v14 map -> technical wins
+        self.assertAlmostEqual(predictor.merge(groups), 1.0, places=9)
 
     def test_tuning_json_matches_verified_config(self):
         """Validate tuning.json STRUCTURE + invariants + live reload, not
-        hard-coded 62/35 values (the daily agent owns the numbers)."""
+        hard-coded threshold values (the daily agent owns the numbers)."""
         with open(os.path.join(REPO, "tuning.json"), encoding="utf-8") as fh:
             t = json.load(fh)
-        self.assertTrue(str(t.get("version", "")).startswith("13"))
-        self.assertEqual(t.get("calibration_mode"),
-                         "weekly_non_overlapping_hedge")
+        self.assertTrue(str(t.get("version", "")).startswith("14"))
+        self.assertEqual(t.get("calibration_mode"), "v14_frozen_until_120d")
         w = t["weights"]
-        for g in ("oz_mom24", "technical", "consensus", "fx_mr", "gap_mr",
-                  "macro_xasset", "news"):
+        for g in ("stale", "technical", "consensus", "news", "macro_xasset"):
             self.assertIn(g, w)
             self.assertTrue(0 < w[g] <= 1, f"weight {g}={w[g]} out of range")
+        for g in ("oz_mom24", "fx_mr", "gap_mr"):
+            self.assertEqual(w[g], 0.0, f"shadow group {g} must stay 0.0")
         self.assertAlmostEqual(sum(w.values()), 1.0, places=6)
         th = t["thresholds"]
         up, dn = th["up_threshold"], th["down_threshold"]
         self.assertTrue(55 <= up <= 70, f"up_threshold {up} outside rails")
         self.assertTrue(30 <= dn <= 45, f"down_threshold {dn} outside rails")
-        self.assertGreaterEqual(up, dn + 10)          # real FLAT band
+        self.assertGreaterEqual(up, dn + 10)          # real legacy band
         knobs = t["knobs"]
         self.assertTrue(0 <= knobs["ladder_confirm"] <= 6)
         self.assertTrue(0.3 <= knobs["milestone_pct"] <= 1.0)
         # live reload: predictor really reads these numbers from the file
+        self.assertEqual(predictor._tuned("weights", "stale", None), w["stale"])
         self.assertEqual(predictor._tuned("thresholds", "up_threshold", None),
                          up)
         self.assertEqual(predictor._tuned("knobs", "ladder_confirm", None),
@@ -363,9 +389,11 @@ class MergeAndMigrationTests(unittest.TestCase):
         with open(pred, newline="", encoding="utf-8") as fh:
             rows = [r for r in csv.reader(fh) if r]
         self.assertEqual(rows[0], predictor.PRED_HEADER)
+        self.assertEqual(rows[0][-3:], ["stale", "spread_k", "raw_score"])
         self.assertEqual(len(rows[1]), len(predictor.PRED_HEADER))
         self.assertEqual(rows[1][:20], old_row)   # history intact
         self.assertEqual(rows[1][20], "")         # fx_mr empty on old rows
+        self.assertEqual(rows[1][-3:], ["", "", ""])  # v14 cols empty on old rows
         # historical row values survive a DictReader round-trip
         with open(pred, newline="", encoding="utf-8") as fh:
             d = next(csv.DictReader(fh))
@@ -483,9 +511,9 @@ class V12BugfixRegressionTests(unittest.TestCase):
                     self.assertTrue(all(g > 0 for g in gaps))
                 else:
                     self.assertTrue(all(g < 0 for g in gaps))
-            # unclamped they would be (70,77,84,92,102) and (30,23,16,8,-2)
-            self.assertEqual(predictor.LADDER_UP, (70, 77, 84, 92, 98))
-            self.assertEqual(predictor.LADDER_DOWN, (30, 23, 16, 8, 2))
+            # unclamped they would be (70,77,84) and (30,23,16)
+            self.assertEqual(predictor.LADDER_UP, (70, 77, 84))
+            self.assertEqual(predictor.LADDER_DOWN, (30, 23, 16))
         finally:
             (predictor.UP_THRESHOLD, predictor.DOWN_THRESHOLD,
              predictor.LADDER_UP, predictor.LADDER_DOWN) = orig
@@ -582,16 +610,20 @@ class RssXmlGuardTests(unittest.TestCase):
 # daily_agent rails for the 4th group
 # --------------------------------------------------------------------------- #
 class DailyAgentRailTests(unittest.TestCase):
-    def test_groups_include_fx_mr(self):
+    def test_groups_v14_family(self):
         import daily_agent
         self.assertEqual(daily_agent.GROUPS,
-                         ("oz_mom24", "technical", "consensus", "fx_mr",
-                          "gap_mr", "macro_xasset", "news"))
-        self.assertIn("fx_mr", daily_agent.DEFAULT_WEIGHTS)
+                         ("stale", "technical", "consensus", "news",
+                          "macro_xasset", "oz_mom24", "fx_mr", "gap_mr"))
+        self.assertEqual(daily_agent.DEFAULT_WEIGHTS["oz_mom24"], 0.0)
+        self.assertEqual(daily_agent.DEFAULT_WEIGHTS["fx_mr"], 0.0)
+        self.assertEqual(daily_agent.DEFAULT_WEIGHTS["gap_mr"], 0.0)
         self.assertEqual(daily_agent.DEFAULT_THRESHOLDS,
                          {"up_threshold": 62, "down_threshold": 35})
-        self.assertEqual(daily_agent.GROUP_BOUNDS["fx_mr"], (0.05, 0.30))
-        self.assertIn("fx_mr", daily_agent.SYS_PROMPT)
+        self.assertEqual(daily_agent.MIN_INDEPENDENT_DAYS, 120)
+        self.assertIn("stale", daily_agent.SYS_PROMPT)
+        self.assertIn("frozen", daily_agent.SYS_PROMPT)
+        self.assertIn("fx_mr", daily_agent.DEFAULT_WEIGHTS)
 
     def test_fx_mr_weight_clamped_to_bounds(self):
         import daily_agent
@@ -651,12 +683,19 @@ class EndToEndSmokeTests(unittest.TestCase):
         data = json.loads(lines[-1])          # the JSON line is printed last
         self.assertIn("pct", data)
         self.assertIn("direction", data)
-        self.assertTrue(2.0 <= data["pct"] <= 98.0)
+        self.assertTrue(30.0 <= data["pct"] <= 70.0)   # v14 display cap
+        self.assertIn(data["direction"], ("UP", "DOWN", "NEUTRAL"))
+        for key in ("raw_score", "tau", "spread_k", "event_shrink"):
+            self.assertIn(key, data)
         names = {g["group"] for g in data["groups"]}
-        # fx_mr must always be present (fail-soft, no network needed)
+        # fx_mr + stale must always be present (fail-soft, no network needed)
+        self.assertIn("stale", names)
         self.assertIn("fx_mr", names)
         self.assertIn("technical", names)
         self.assertIn("news", names)
+        stale = next(g for g in data["groups"] if g["group"] == "stale")
+        self.assertTrue(-1.0 <= stale["score"] <= 1.0)
+        self.assertTrue(stale["detail"])
         fx = next(g for g in data["groups"] if g["group"] == "fx_mr")
         self.assertTrue(-1.0 <= fx["score"] <= 1.0)
         self.assertTrue(fx["detail"])
@@ -671,6 +710,7 @@ class EndToEndSmokeTests(unittest.TestCase):
         self.assertIn("accuracy", data)
         self.assertIn("config", data)
         self.assertAlmostEqual(sum(data["config"]["weights"].values()), 1.0, places=3)
+        self.assertIn("stale", data["config"]["weights"])
         self.assertIn("oz_mom24", data["config"]["weights"])
         # thresholds follow tuning.json (65/35 today) - assert the rails,
         # never a hard-coded number the daily agent is allowed to move
@@ -682,6 +722,7 @@ class EndToEndSmokeTests(unittest.TestCase):
         self.assertTrue(30 <= dn <= 45)
         self.assertGreaterEqual(up, dn + 10)
         groups = (data.get("signals_last60") or {}).get("groups", {})
+        self.assertIn("stale", groups)
         self.assertIn("fx_mr", groups)
 
 
@@ -714,57 +755,44 @@ class V13UpgradeTests(unittest.TestCase):
         self.assertAlmostEqual(score, 0.4 * 0.5 + 0.4 * 0.25 + 0.2 * (-0.5), places=6)
         self.assertEqual(len(tfs), 3)
 
-    def test_macro_feeds_scoring_and_vix_dampener(self):
+    def test_macro_feeds_dxy_us10y_only(self):
         import macro_feeds
+        import math
+        # DXY -0.8% and US10Y -2.5% sit exactly at their z=1 raw points:
+        # tanh(z/2) = tanh(0.5) = 0.4621 on both legs
         res_calm = macro_feeds.score_from_quotes({
             "dxy": {"change": -0.8},
             "us10y": {"close": 4.2, "change": -2.5},
-            "gdx": {"change": 3.0},
-            "gld": {"change": 1.0},
-            "vix": {"close": 16.0},
         })
-        self.assertAlmostEqual(res_calm["score"], 1.0, places=3)
-        res_panic = macro_feeds.score_from_quotes({
+        expected = math.tanh(0.5)
+        self.assertAlmostEqual(res_calm["score"], round(expected, 3), places=3)
+        self.assertEqual(res_calm["weight"], 1.0)
+        # large adverse moves saturate the tanh smoothly at +/-1
+        res_sat = macro_feeds.score_from_quotes({
+            "dxy": {"change": -8.0}, "us10y": {"change": -25.0}})
+        self.assertAlmostEqual(res_sat["score"], 1.0, places=3)
+        # GDX/GLD/VIX quotes are entirely ignored in v14
+        res_noise = macro_feeds.score_from_quotes({
             "dxy": {"change": 0.0},
             "us10y": {"change": 0.0},
-            "gdx": {"change": 2.0},
-            "gld": {"change": 0.0},
-            "vix": {"close": 30.0},
+            "gdx": {"change": 10.0},
+            "gld": {"change": -10.0},
+            "vix": {"close": 80.0},
         })
-        self.assertAlmostEqual(res_panic["score"], 0.125, places=3)
+        self.assertAlmostEqual(res_noise["score"], 0.0, places=6)
+        self.assertNotIn("GDX", res_noise["detail"])
+        self.assertNotIn("VIX", res_noise["detail"])
+        # one leg unavailable -> renormalize over the other (same tanh(0.5))
+        res_half = macro_feeds.score_from_quotes({"dxy": {"change": -0.8}})
+        self.assertAlmostEqual(res_half["score"], round(expected, 3), places=3)
+        # both unavailable -> offline (weight 0.0)
         res_empty = macro_feeds.score_from_quotes({})
         self.assertEqual(res_empty["weight"], 0.0)
-
-    def test_regime_engine_all_five_regimes_and_event_band(self):
-        import regime_engine
-        # 1. Tier-1 event window (1h before FOMC Dec 9, 2026 19:00 UTC)
-        ev_dt = datetime(2026, 12, 9, 18, 0, 0, tzinfo=timezone.utc)
-        r_ev = regime_engine.select_regime(now_utc=ev_dt)
-        self.assertEqual(r_ev["regime"], "tier1_event")
-        self.assertEqual(r_ev["up_threshold"], 66)
-        self.assertEqual(r_ev["down_threshold"], 31)
-        self.assertAlmostEqual(sum(r_ev["weights"].values()), 1.0, places=3)
-
-        # 2. FX stress
-        normal_dt = datetime(2026, 12, 4, 11, 0, 0, tzinfo=timezone.utc)
-        r_fx = regime_engine.select_regime(now_utc=normal_dt, fx_chg_24h=1.2)
-        self.assertEqual(r_fx["regime"], "fx_stress")
-        self.assertGreater(r_fx["weights"]["fx_mr"], r_fx["weights"]["consensus"])
-
-        # 3. Overnight catchup
-        night_dt = datetime(2026, 12, 4, 4, 0, 0, tzinfo=timezone.utc)
-        r_night = regime_engine.select_regime(now_utc=night_dt)
-        self.assertEqual(r_night["regime"], "overnight_catchup")
-        self.assertGreater(r_night["weights"]["oz_mom24"], 0.30)
-
-        # 4. London-NY overlap
-        ln_dt = datetime(2026, 12, 4, 14, 0, 0, tzinfo=timezone.utc)
-        r_ln = regime_engine.select_regime(now_utc=ln_dt)
-        self.assertEqual(r_ln["regime"], "london_ny_overlap")
-
-        # 5. Normal Cairo
-        r_norm = regime_engine.select_regime(now_utc=normal_dt)
-        self.assertEqual(r_norm["regime"], "normal_cairo")
+        # the fetch list no longer carries GDX/GLD/VIX
+        self.assertNotIn("gdx", macro_feeds.SYMBOLS)
+        self.assertNotIn("gld", macro_feeds.SYMBOLS)
+        self.assertNotIn("vix", macro_feeds.SYMBOLS)
+        self.assertNotIn("gdx", macro_feeds.YAHOO_SYMBOLS)
 
     def test_oz_mom24_no_lookahead(self):
         res = predictor.oz_momentum_24h(os.path.join(REPO, "data", "gold_prices.csv"),
@@ -811,9 +839,9 @@ class V13UpgradeTests(unittest.TestCase):
             karats=karats, prem={"gap_pct": 2.96}, regime_info=rinfo,
             groups=groups, eff_w=eff_w,
         )
-        for token in ("21K: 5,825 EGP", "18K: 4,995 EGP", "Regime:", "Global XAU 24h", "Macro & Gold Stocks", "%):"):
+        for token in ("21K: 5,825 EGP", "18K: 4,995 EGP", "Regime:", "Global XAU 24h", "DXY & US10Y", "%):"):
             self.assertIn(token, en)
-        for token in ("عيار 21: 5,825 ج", "عيار 18: 4,995 ج", "الوضع الحالي:", "زخم الأوقية 24س", "الماكرو وأسهم الذهب", "%):"):
+        for token in ("عيار 21: 5,825 ج", "عيار 18: 4,995 ج", "الوضع الحالي:", "زخم الأوقية 24س", "الدولار والعائد الأمريكي", "%):"):
             self.assertIn(token, ar)
 
     def test_daily_agent_non_overlapping_hedge_calibration(self):
@@ -824,7 +852,13 @@ class V13UpgradeTests(unittest.TestCase):
         )
         self.assertAlmostEqual(sum(w.values()), 1.0, places=3)
         self.assertIn("independent days", note)
+        # live log has far fewer than 120 independent days -> frozen
+        self.assertEqual(applied, [])
+        self.assertIn("frozen", note)
         for g in daily_agent.GROUPS:
+            if daily_agent.DEFAULT_WEIGHTS[g] <= 0:
+                self.assertEqual(w[g], 0.0, f"shadow group {g} moved")
+                continue
             lo, hi = daily_agent.GROUP_BOUNDS[g]
             self.assertTrue(lo - 0.02 <= w[g] <= hi + 0.02)
 
@@ -870,8 +904,8 @@ class V13_1WeightGovernanceTests(unittest.TestCase):
             daily_agent.TUNING_LOG_PATH = os.path.join(tmp, "tuning_log.csv")
             with open(daily_agent.TUNING_PATH, "w", encoding="utf-8") as fh:
                 json.dump({
-                    "version": "13.1",
-                    "calibration_mode": "weekly_non_overlapping_hedge",
+                    "version": "14.0",
+                    "calibration_mode": "v14_frozen_until_120d",
                     "weights": dict(daily_agent.DEFAULT_WEIGHTS),
                     "knobs": dict(daily_agent.DEFAULT_KNOBS),
                     "thresholds": dict(daily_agent.DEFAULT_THRESHOLDS),
@@ -887,8 +921,8 @@ class V13_1WeightGovernanceTests(unittest.TestCase):
             )
             with open(daily_agent.TUNING_PATH, encoding="utf-8") as fh:
                 saved = json.load(fh)
-            self.assertEqual(saved.get("version"), "13.1")
-            self.assertEqual(saved.get("calibration_mode"), "weekly_non_overlapping_hedge")
+            self.assertEqual(saved.get("version"), "14.0")
+            self.assertEqual(saved.get("calibration_mode"), "v14_frozen_until_120d")
         finally:
             daily_agent.TUNING_PATH = orig_tp
             daily_agent.TUNING_LOG_PATH = orig_tl
@@ -912,68 +946,99 @@ class V13_1WeightGovernanceTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# v13.2 regression: fx_stress 2-run confirmation hysteresis (Fix 2)
+# v14 regression: 2 session states (frozen/open) + tier-1 event shrink
 # --------------------------------------------------------------------------- #
-class FxStressHysteresisTests(unittest.TestCase):
-    """A |24h FX| in [0.6, 1.0) (or |gap Z| >= 1.5) must need 2-run
-    confirmation before selecting fx_stress; >= 1.0% enters immediately;
-    an active fx_stress stays sticky."""
+class RegimeEngineV14Tests(unittest.TestCase):
+    """v14 replaces the 5-regime matrix with two hour-driven session states
+    and an event_shrink factor: 0.5 within +/-2h of a tier-1 event."""
 
-    NORMAL_DT = datetime(2026, 12, 4, 11, 0, 0, tzinfo=timezone.utc)
+    OPEN_DT = datetime(2026, 12, 4, 14, 0, 0, tzinfo=timezone.utc)
+    NIGHT_DT = datetime(2026, 12, 4, 3, 0, 0, tzinfo=timezone.utc)
 
-    def test_single_06_run_from_normal_is_ignored(self):
+    def test_frozen_session_exact_weights(self):
         import regime_engine
-        r = regime_engine.select_regime(now_utc=self.NORMAL_DT,
-                                        fx_chg_24h=0.65,
-                                        prev_regime="normal_cairo")
-        self.assertNotEqual(r["regime"], "fx_stress")
+        for hour in (23, 3, 8):        # 23:00-08:59 UTC
+            dt = datetime(2026, 12, 4, hour, 30, tzinfo=timezone.utc)
+            r = regime_engine.select_regime(now_utc=dt)
+            self.assertEqual(r["regime"], "frozen", f"hour {hour}")
+            self.assertAlmostEqual(r["weights"]["stale"], 0.50, places=3)
+            self.assertAlmostEqual(r["weights"]["technical"], 0.125, places=3)
+            self.assertAlmostEqual(r["weights"]["consensus"], 0.125, places=3)
+            self.assertAlmostEqual(r["weights"]["news"], 0.15, places=3)
+            self.assertAlmostEqual(r["weights"]["macro_xasset"], 0.10, places=3)
+            for g in ("oz_mom24", "fx_mr", "gap_mr"):
+                self.assertEqual(r["weights"][g], 0.0)
+            self.assertAlmostEqual(sum(r["weights"].values()), 1.0, places=6)
 
-    def test_second_confirmed_run_enters_from_normal_cairo(self):
+    def test_open_session_exact_weights(self):
         import regime_engine
-        r = regime_engine.select_regime(now_utc=self.NORMAL_DT,
-                                        fx_chg_24h=0.65,
-                                        prev_regime="normal_cairo",
-                                        prev_fx_stress=True)
-        self.assertEqual(r["regime"], "fx_stress")
+        for hour in (9, 14, 22):       # 09:00-22:59 UTC
+            dt = datetime(2026, 12, 4, hour, 0, tzinfo=timezone.utc)
+            r = regime_engine.select_regime(now_utc=dt)
+            self.assertEqual(r["regime"], "open", f"hour {hour}")
+            self.assertAlmostEqual(r["weights"]["stale"], 0.10, places=3)
+            self.assertAlmostEqual(r["weights"]["technical"], 0.275, places=3)
+            self.assertAlmostEqual(r["weights"]["consensus"], 0.275, places=3)
+            self.assertAlmostEqual(r["weights"]["news"], 0.20, places=3)
+            self.assertAlmostEqual(r["weights"]["macro_xasset"], 0.15, places=3)
+            for g in ("oz_mom24", "fx_mr", "gap_mr"):
+                self.assertEqual(r["weights"][g], 0.0)
+            self.assertAlmostEqual(sum(r["weights"].values()), 1.0, places=6)
 
-    def test_second_confirmed_run_enters_from_london_overlap(self):
+    def test_event_shrink_half_within_2h(self):
         import regime_engine
-        ln = datetime(2026, 12, 4, 14, 0, 0, tzinfo=timezone.utc)
-        r = regime_engine.select_regime(now_utc=ln, fx_chg_24h=0.7,
-                                        prev_regime="london_ny_overlap",
-                                        prev_fx_stress=True)
-        self.assertEqual(r["regime"], "fx_stress")
+        # FOMC 2026-12-09 19:00 UTC sits in the committed calendar
+        for dt, expect in ((datetime(2026, 12, 9, 18, 30, tzinfo=timezone.utc), 0.5),
+                           (datetime(2026, 12, 9, 20, 45, tzinfo=timezone.utc), 0.5),
+                           (datetime(2026, 12, 9, 16, 30, tzinfo=timezone.utc), 1.0),
+                           (datetime(2026, 12, 9, 21, 30, tzinfo=timezone.utc), 1.0),
+                           (datetime(2026, 12, 4, 11, 0, tzinfo=timezone.utc), 1.0)):
+            r = regime_engine.select_regime(now_utc=dt)
+            self.assertEqual(r["event_shrink"], expect, f"{dt}")
+        r = regime_engine.select_regime(
+            now_utc=datetime(2026, 12, 9, 18, 30, tzinfo=timezone.utc))
+        self.assertIn("FOMC", r["event_en"] or "")
 
-    def test_gap_z_confirmed_entry(self):
+    def test_thresholds_pass_through_unchanged(self):
+        # v14: events shrink the score; the legacy band is never widened
         import regime_engine
-        r = regime_engine.select_regime(now_utc=self.NORMAL_DT, gap_z=1.6,
-                                        prev_regime="normal_cairo",
-                                        prev_fx_stress=True)
-        self.assertEqual(r["regime"], "fx_stress")
-        r2 = regime_engine.select_regime(now_utc=self.NORMAL_DT, gap_z=1.6,
-                                         prev_regime="normal_cairo")
-        self.assertNotEqual(r2["regime"], "fx_stress")
+        r = regime_engine.select_regime(
+            now_utc=datetime(2026, 12, 9, 18, 30, tzinfo=timezone.utc),
+            base_up=65, base_down=35)
+        self.assertEqual(r["up_threshold"], 65)
+        self.assertEqual(r["down_threshold"], 35)
 
-    def test_stays_while_prev_regime_is_fx_stress(self):
+    def test_return_keys_backward_compatible(self):
         import regime_engine
-        r = regime_engine.select_regime(now_utc=self.NORMAL_DT,
-                                        fx_chg_24h=0.65,
-                                        prev_regime="fx_stress")
-        self.assertEqual(r["regime"], "fx_stress")
+        r = regime_engine.select_regime(now_utc=self.OPEN_DT)
+        for key in ("regime", "label_en", "label_ar", "weights",
+                    "event_shrink", "up_threshold", "down_threshold",
+                    "event_en", "event_ar", "next_event_en", "next_event_ar"):
+            self.assertIn(key, r)
+        for regime in ("frozen", "open"):
+            en, ar = regime_engine.REGIME_LABELS[regime]
+            self.assertTrue(en and ar, f"missing bilingual label for {regime}")
+        self.assertEqual(r["label_en"], regime_engine.REGIME_LABELS["open"][0])
+        self.assertTrue(r["label_ar"])
 
-    def test_immediate_entry_at_1pct(self):
+    def test_legacy_fx_args_are_ignored(self):
+        # the v13.2 hysteresis arguments still exist but cannot pull the
+        # state away from the hour-driven matrix (no fx_stress in v14)
         import regime_engine
-        r = regime_engine.select_regime(now_utc=self.NORMAL_DT,
-                                        fx_chg_24h=1.2,
-                                        prev_regime="normal_cairo",
-                                        prev_fx_stress=False)
-        self.assertEqual(r["regime"], "fx_stress")
+        r = regime_engine.select_regime(
+            now_utc=self.OPEN_DT, fx_chg_24h=5.0, gap_z=99.0,
+            prev_regime="fx_stress", prev_fx_stress=True,
+            calibrated_weights={"stale": 0.9, "news": 0.9})
+        self.assertEqual(r["regime"], "open")
+        self.assertAlmostEqual(r["weights"]["stale"], 0.10, places=3)
+        self.assertAlmostEqual(r["weights"]["technical"], 0.275, places=3)
 
-    def test_signature_backward_compatible(self):
-        import inspect
+    def test_bilingual_labels_render(self):
         import regime_engine
-        params = inspect.signature(regime_engine.select_regime).parameters
-        self.assertEqual(params["prev_fx_stress"].default, False)
+        r_f = regime_engine.select_regime(now_utc=self.NIGHT_DT)
+        self.assertEqual(r_f["regime"], "frozen")
+        self.assertIn("frozen", r_f["label_en"].lower())
+        self.assertTrue(r_f["label_ar"])
 
 
 # --------------------------------------------------------------------------- #
@@ -1155,13 +1220,14 @@ class DailyAgentFixTests(unittest.TestCase):
             self.assertIn(c, rows[0])
         self.assertEqual(rows[0]["regime"], "fx_stress")
 
-    def test_sys_prompt_lists_real_regimes(self):
+    def test_sys_prompt_lists_v14_states_and_signals(self):
         import daily_agent
-        for name in ("normal_cairo", "overnight_catchup", "london_ny_overlap",
-                     "fx_stress", "tier1_event"):
-            self.assertIn(name, daily_agent.SYS_PROMPT)
-        self.assertNotIn("event_window", daily_agent.SYS_PROMPT)
-        self.assertNotIn("illiquid_gap", daily_agent.SYS_PROMPT)
+        for token in ("frozen (23:00-08:59", "open (09:00-22:59", "stale",
+                      "NEUTRAL", "spread", "event_shrink", "tau"):
+            self.assertIn(token, daily_agent.SYS_PROMPT)
+        for gone in ("normal_cairo", "overnight_catchup", "london_ny_overlap",
+                     "fx_stress", "tier1_event", "GDX"):
+            self.assertNotIn(gone, daily_agent.SYS_PROMPT)
 
     def test_apply_code_patch_runs_unit_tests_and_rolls_back(self):
         import daily_agent
@@ -1267,6 +1333,12 @@ class TelegramBotFixTests(unittest.TestCase):
         src = inspect.getsource(self.tb)
         for key in self.tb.TXT:
             self.assertIn(f'"{key}"', src, f"dead TXT key: {key}")
+
+    def test_dir_ar_covers_neutral_and_legacy_flat(self):
+        self.assertEqual(self.tb.DIR_AR["NEUTRAL"], "محايد")
+        self.assertEqual(self.tb.DIR_AR["UP"], "صاعد")
+        self.assertEqual(self.tb.DIR_AR["DOWN"], "هابط")
+        self.assertEqual(self.tb.DIR_AR["FLAT"], "مستقر")   # legacy rows
 
 
 # --------------------------------------------------------------------------- #
@@ -1576,6 +1648,568 @@ class NewsLevelBoundaryTests(unittest.TestCase):
         # "150" must not match inside "1503"
         self.assertFalse(news_reader.verify_level(
             150, "USD/gram", "prices around 1503 continue"))
+
+
+# --------------------------------------------------------------------------- #
+# v14 regression: stale_catchup() self-gating Sagha catch-up signal
+# --------------------------------------------------------------------------- #
+class StaleCatchupTests(unittest.TestCase):
+    PRIMARY = "gold-price-today.com"
+
+    def _csv(self, rows, prefix="gw_stale_"):
+        tmp = tempfile.mkdtemp(prefix=prefix)
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "gold_prices.csv")
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["timestamp_utc", "gold_21k_sell", "ounce_usd",
+                        "source"])
+            w.writerows(rows)
+        return path
+
+    def test_zero_right_after_sagha_reprice(self):
+        # the latest row IS a reprice (6300 -> 6310): the anchor resets to
+        # the current ounce, so the raw gap collapses to exactly 0.0
+        path = self._csv([
+            (_ts(NOW - timedelta(hours=2)), "6300", "3700", self.PRIMARY),
+            (_ts(NOW), "6310", "3705", self.PRIMARY),
+        ])
+        res = predictor.stale_catchup(path, now=NOW)
+        self.assertEqual(res["group"], "stale")
+        self.assertEqual(res["score"], 0.0)
+        self.assertEqual(res["raw"], 0.0)
+
+    def test_positive_when_ounce_moves_while_price_flat(self):
+        path = self._csv([
+            (_ts(NOW - timedelta(hours=2)), "6300", "3700", self.PRIMARY),
+            (_ts(NOW), "6300", "3770", self.PRIMARY),
+        ])
+        res = predictor.stale_catchup(path, now=NOW)
+        self.assertGreater(res["raw"], 0.0)
+        self.assertGreater(res["score"], 0.5)
+
+    def test_negative_when_ounce_falls_while_price_flat(self):
+        path = self._csv([
+            (_ts(NOW - timedelta(hours=2)), "6300", "3700", self.PRIMARY),
+            (_ts(NOW), "6300", "3630", self.PRIMARY),
+        ])
+        res = predictor.stale_catchup(path, now=NOW)
+        self.assertLess(res["raw"], 0.0)
+        self.assertLess(res["score"], -0.5)
+
+    def test_strict_no_lookahead(self):
+        # a huge future ounce move must never leak into the score at NOW
+        path = self._csv([
+            (_ts(NOW - timedelta(hours=2)), "6300", "3700", self.PRIMARY),
+            (_ts(NOW), "6300", "3700", self.PRIMARY),
+            (_ts(NOW + timedelta(hours=5)), "6300", "4000", self.PRIMARY),
+        ])
+        res = predictor.stale_catchup(path, now=NOW)
+        self.assertEqual(res["raw"], 0.0)
+        self.assertEqual(res["score"], 0.0)
+
+    def test_ignores_intl_spot_estimate_rows(self):
+        # estimate rows price 21K at the official FX (~4% below Sagha) and
+        # would fake both a reprice and an ounce step
+        path = self._csv([
+            (_ts(NOW - timedelta(hours=3)), "6300", "3700", self.PRIMARY),
+            (_ts(NOW - timedelta(hours=2)), "6300", "3700", self.PRIMARY),
+            (_ts(NOW - timedelta(hours=1)), "6300", "3770", self.PRIMARY),
+            (_ts(NOW - timedelta(minutes=30)), "6100", "3650",
+             "intl-spot-estimate"),
+        ])
+        res = predictor.stale_catchup(path, now=NOW)
+        self.assertGreater(res["score"], 0.5)   # still the 3700 -> 3770 gap
+
+    def test_falls_back_to_all_rows_when_primary_thin(self):
+        path = self._csv([
+            (_ts(NOW - timedelta(hours=2)), "6300", "3700", self.PRIMARY),
+            (_ts(NOW), "6300", "3770", "intl-spot-estimate"),
+        ])
+        res = predictor.stale_catchup(path, now=NOW)
+        self.assertGreater(res["score"], 0.5)
+
+    def test_stale_feed_is_neutral(self):
+        path = self._csv([
+            (_ts(NOW - timedelta(hours=10)), "6300", "3700", self.PRIMARY),
+            (_ts(NOW - timedelta(hours=9)), "6300", "3770", self.PRIMARY),
+        ])
+        res = predictor.stale_catchup(path, now=NOW)
+        self.assertEqual(res["score"], 0.0)
+        self.assertIn("stale", res["detail"])
+
+    def test_missing_file_is_fail_soft(self):
+        res = predictor.stale_catchup(os.path.join(
+            tempfile.gettempdir(), "gw_stale_nope.csv"), now=NOW)
+        self.assertEqual(res["score"], 0.0)
+        self.assertEqual(res["weight"], 1.0)
+
+
+# --------------------------------------------------------------------------- #
+# v14 regression: sagha_spread_shrink() quantile shrink factor
+# --------------------------------------------------------------------------- #
+class SaghaSpreadShrinkTests(unittest.TestCase):
+    PRIMARY = "gold-price-today.com"
+    NOW = datetime(2026, 11, 24, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _csv(self, rows, prefix="gw_spread_"):
+        tmp = tempfile.mkdtemp(prefix=prefix)
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "gold_prices.csv")
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["timestamp_utc", "gold_21k_sell", "gold_21k_buy",
+                        "source"])
+            w.writerows(rows)
+        return path
+
+    def _rows(self, sells_buys):
+        # open hours (10:00-10:30 UTC), 6-minute spacing
+        base = datetime(2026, 11, 24, 10, 0, 0)
+        out = []
+        for i, (sell, buy, src) in enumerate(sells_buys):
+            ts = base + timedelta(minutes=6 * i)
+            out.append((_ts(ts), str(sell), str(buy), src))
+        return out
+
+    def test_k_half_when_spread_doubles_median(self):
+        rows = self._rows([(6300, 6237, self.PRIMARY)] * 5 +
+                          [(6300, 6174, self.PRIMARY)])   # 1% ... 2%
+        res = predictor.sagha_spread_shrink(self._csv(rows), now=self.NOW)
+        self.assertEqual(res["n"], 6)
+        self.assertAlmostEqual(res["med_spread"], 1.0, places=2)
+        self.assertAlmostEqual(res["spread_now"], 2.0, places=2)
+        self.assertAlmostEqual(res["spread_k"], 0.5, places=3)
+
+    def test_k_one_at_or_below_median(self):
+        rows = self._rows([(6300, 6237, self.PRIMARY)] * 5 +
+                          [(6300, 6250, self.PRIMARY)])   # 1% ... 0.79%
+        res = predictor.sagha_spread_shrink(self._csv(rows), now=self.NOW)
+        self.assertEqual(res["spread_k"], 1.0)
+
+    def test_zero_spread_treated_as_missing(self):
+        # the newest row shows sell == buy (0.00% scrape artifact) -> the
+        # shrink falls back to the previous open-hours spread (== median)
+        rows = self._rows([(6300, 6237, self.PRIMARY)] * 5 +
+                          [(6300, 6300, self.PRIMARY)])
+        res = predictor.sagha_spread_shrink(self._csv(rows), now=self.NOW)
+        self.assertEqual(res["n"], 5)
+        self.assertEqual(res["spread_k"], 1.0)
+
+    def test_thin_history_stays_one(self):
+        rows = self._rows([(6300, 6237, self.PRIMARY)] * 2 +
+                          [(6300, 6174, self.PRIMARY)])
+        res = predictor.sagha_spread_shrink(self._csv(rows), now=self.NOW)
+        self.assertEqual(res["spread_k"], 1.0)
+        self.assertEqual(res["n"], 3)
+
+    def test_estimate_rows_never_poison_the_median(self):
+        # intl-spot-estimate rows must not count toward n / median / now
+        rows = self._rows([(6300, 6237, self.PRIMARY)] * 5) + \
+            [(_ts(datetime(2026, 11, 24, 11, 0, 0)), "6100", "6000",
+              "intl-spot-estimate")]
+        res = predictor.sagha_spread_shrink(self._csv(rows), now=self.NOW)
+        self.assertEqual(res["n"], 5)
+        self.assertEqual(res["spread_k"], 1.0)
+
+    def test_missing_file_is_one(self):
+        res = predictor.sagha_spread_shrink(os.path.join(
+            tempfile.gettempdir(), "gw_spread_nope.csv"), now=self.NOW)
+        self.assertEqual(res["spread_k"], 1.0)
+
+
+# --------------------------------------------------------------------------- #
+# v14 regression: dynamic_threshold_tau() pre-shrink quantile gate
+# --------------------------------------------------------------------------- #
+class DynamicTauTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _write_pred(self, rows, prefix="gw_tau_"):
+        """rows: (days_ago, raw_score) -> predictions.csv with full header."""
+        tmp = tempfile.mkdtemp(prefix=prefix)
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "predictions.csv")
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=predictor.PRED_HEADER)
+            w.writeheader()
+            for days_ago, raw in rows:
+                ts = self.NOW - timedelta(days=days_ago)
+                w.writerow({"timestamp_utc": _ts(ts),
+                            "timestamp_cairo": _ts(ts + timedelta(hours=3)),
+                            "final_pct": 50, "direction": "NEUTRAL",
+                            "raw_score": f"{raw:+.4f}"})
+        return path
+
+    def test_median_of_trailing_60d_window(self):
+        rows = [(1 + i * 0.2, 0.10) for i in range(30)] + [(0.5, 0.50)]
+        tau = predictor.dynamic_threshold_tau(self._write_pred(rows),
+                                              now=self.NOW)
+        self.assertAlmostEqual(tau, 0.10, places=6)
+
+    def test_expanding_window_when_fewer_than_60d(self):
+        recent = [(10 + i, 0.10) for i in range(20)]     # 10-29 days ago
+        older = [(100 + i, 0.30) for i in range(15)]     # beyond the window
+        tau = predictor.dynamic_threshold_tau(
+            self._write_pred(recent + older), now=self.NOW)
+        self.assertAlmostEqual(tau, 0.10, places=6)      # computed, not default
+
+    def test_default_when_too_few_rows(self):
+        rows = [(1 + i * 0.2, 0.10) for i in range(10)]
+        tau = predictor.dynamic_threshold_tau(self._write_pred(rows),
+                                              now=self.NOW)
+        self.assertEqual(tau, 0.12)
+
+    def test_missing_raw_score_column_falls_back(self):
+        tmp = tempfile.mkdtemp(prefix="gw_tau_nc_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "predictions.csv")
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerows([["timestamp_utc", "final_pct"],
+                                      ["2026-12-14 12:00:00", "50"]])
+        self.assertEqual(predictor.dynamic_threshold_tau(path), 0.12)
+
+    def test_neutral_rows_are_included(self):
+        # all rows incl. NEUTRAL count toward tau
+        rows = [(1 + i * 0.2, -0.20) for i in range(30)]   # |raw| = 0.20
+        tau = predictor.dynamic_threshold_tau(self._write_pred(rows),
+                                              now=self.NOW)
+        self.assertAlmostEqual(tau, 0.20, places=6)
+
+    def test_spread_shrink_pushes_marginal_calls_to_neutral(self):
+        # tau is measured on PRE-shrink raw_score, so a shrunken marginal
+        # call lands NEUTRAL instead of ratcheting tau downward
+        rows = [(1 + i * 0.2, 0.10) for i in range(30)] + [(0.5, 0.50)]
+        tau = predictor.dynamic_threshold_tau(self._write_pred(rows),
+                                              now=self.NOW)
+        raw_s = 0.13
+        self.assertEqual(predictor.direction_call(raw_s, tau), "UP")
+        self.assertEqual(
+            predictor.direction_call(raw_s * 0.5, tau), "NEUTRAL")  # k = 0.5
+        self.assertEqual(
+            predictor.direction_call(raw_s * 0.5, tau), "NEUTRAL")  # shrink 0.5
+
+    def test_display_cap_does_not_alter_up_down_decisions(self):
+        for s, expect in ((0.121, "UP"), (-0.121, "DOWN"), (0.0, "NEUTRAL")):
+            self.assertEqual(predictor.direction_call(s, 0.12), expect)
+            pct = predictor.display_pct(s)
+            self.assertTrue(30 <= pct <= 70)
+
+
+# --------------------------------------------------------------------------- #
+# v14 regression: technical.py SMA-gap + 48h-return tanh(z/2) score
+# --------------------------------------------------------------------------- #
+class TechnicalV14Tests(unittest.TestCase):
+    @staticmethod
+    def _series_csv(prefix, prices):
+        tmp = tempfile.mkdtemp(prefix=prefix)
+        path = os.path.join(tmp, "gold_prices.csv")
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["timestamp_utc", "gold_21k_sell", "source"])
+            for i, p in enumerate(prices):
+                ts = datetime(2026, 11, 1, 10, 0, 0) + timedelta(days=i)
+                w.writerow([_ts(ts), str(p), "gold-price-today.com"])
+        return path
+
+    def test_rising_series_scores_bullish(self):
+        import technical
+        path = self._series_csv("gw_tech_up_", [6000 + 10 * i for i in range(60)])
+        res = technical.compute_score(path)
+        self.assertGreater(res["score"], 0.5)
+        self.assertLessEqual(res["score"], 1.0)
+
+    def test_falling_series_scores_bearish(self):
+        import technical
+        path = self._series_csv("gw_tech_dn_", [6590 - 10 * i for i in range(60)])
+        res = technical.compute_score(path)
+        self.assertLess(res["score"], -0.5)
+
+    def test_flat_series_scores_zero(self):
+        import technical
+        path = self._series_csv("gw_tech_fl_", [6300] * 60)
+        res = technical.compute_score(path)
+        self.assertEqual(res["score"], 0.0)
+
+    def test_no_rsi_or_bollinger_anywhere(self):
+        import technical
+        path = self._series_csv("gw_tech_nr_", [6000 + 10 * i for i in range(60)])
+        res = technical.compute_score(path)
+        self.assertNotIn("RSI", res["detail"])
+        self.assertNotIn("Boll", res["detail"])
+        self.assertNotIn("rsi14", res["indicators"])
+        self.assertFalse(hasattr(technical, "rsi"))
+
+    def test_indicators_backward_compatible(self):
+        import technical
+        path = self._series_csv("gw_tech_ind_", [6000 + 10 * i for i in range(60)])
+        res = technical.compute_score(path)
+        for key in ("column", "last", "last_18k", "last_24k", "rows",
+                    "sma20", "sma50", "mom_24h_pct", "mom_7d_pct",
+                    "active_hours_only"):
+            self.assertIn(key, res["indicators"])
+        self.assertTrue(res["indicators"]["active_hours_only"])
+
+    def test_raw_hours_mode_still_works(self):
+        import technical
+        path = self._series_csv("gw_tech_raw_", [6000 + 10 * i for i in range(60)])
+        res = technical.compute_score(path, active_hours_only=False)
+        self.assertFalse(res["indicators"]["active_hours_only"])
+        self.assertTrue(-1.0 <= res["score"] <= 1.0)
+
+
+# --------------------------------------------------------------------------- #
+# v14 regression: official_usdegp() Yahoo EGP=X intraday first
+# --------------------------------------------------------------------------- #
+class OfficialFxTests(unittest.TestCase):
+    class _FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    def setUp(self):
+        import local_premium
+        self.lp = local_premium
+        self._orig_get = self.lp.requests.get
+        self.lp._FX_CACHE["t"], self.lp._FX_CACHE["v"] = 0.0, None
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        self.lp.requests.get = self._orig_get
+        self.lp._FX_CACHE["t"], self.lp._FX_CACHE["v"] = 0.0, None
+
+    def _serve(self, yahoo_fn, erapi_fn):
+        calls = []
+
+        def fake_get(url, *a, **k):
+            calls.append(url)
+            if "EGP=X" in url:
+                return yahoo_fn(calls)
+            return erapi_fn(calls)
+
+        self.lp.requests.get = fake_get
+        return calls
+
+    def test_yahoo_intraday_preferred(self):
+        yahoo_payload = {"chart": {"result": [{
+            "meta": {"regularMarketPrice": 53.75},
+            "indicators": {"quote": [{"close": [53.5, 53.6, 53.7]}]}}]}}
+        calls = self._serve(
+            lambda c: self._FakeResp(yahoo_payload),
+            lambda c: self._FakeResp({"rates": {"EGP": 51.0}}))
+        self.assertAlmostEqual(self.lp.official_usdegp(), 53.75, places=3)
+        self.assertEqual(len(calls), 1)          # er-api never contacted
+
+    def test_falls_back_to_er_api_on_yahoo_error(self):
+        def boom(*a, **k):
+            raise RuntimeError("yahoo down")
+
+        calls = self._serve(boom,
+                            lambda c: self._FakeResp({"rates": {"EGP": 51.25}}))
+        self.assertAlmostEqual(self.lp.official_usdegp(), 51.25, places=3)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("EGP=X", calls[0])
+        self.assertIn("er-api", calls[1])
+
+    def test_single_bar_spike_rejected(self):
+        # +67% single-bar jump = feed artifact, not a real EGP move
+        payload = {"chart": {"result": [{
+            "meta": {},
+            "indicators": {"quote": [{"close": [53.5, 53.6, 95.0]}]}}]}}
+        self._serve(lambda c: self._FakeResp(payload),
+                    lambda c: self._FakeResp({"rates": {"EGP": 51.0}}))
+        self.assertAlmostEqual(self.lp.official_usdegp(), 53.6, places=3)
+
+    def test_regular_market_price_spike_rejected(self):
+        payload = {"chart": {"result": [{
+            "meta": {"regularMarketPrice": 95.0},
+            "indicators": {"quote": [{"close": [53.5, 53.6]}]}}]}}
+        self._serve(lambda c: self._FakeResp(payload),
+                    lambda c: self._FakeResp({"rates": {"EGP": 51.0}}))
+        self.assertAlmostEqual(self.lp.official_usdegp(), 53.6, places=3)
+
+    def test_nonpositive_values_rejected(self):
+        payload = {"chart": {"result": [{
+            "meta": {"regularMarketPrice": -3.0},
+            "indicators": {"quote": [{"close": [53.5, 53.6]}]}}]}}
+        self._serve(lambda c: self._FakeResp(payload),
+                    lambda c: self._FakeResp({"rates": {"EGP": 51.0}}))
+        self.assertAlmostEqual(self.lp.official_usdegp(), 53.6, places=3)
+        empty = {"chart": {"result": [{"meta": {}, "indicators": {"quote": [{"close": [0, -1]}]}}]}}
+        self.assertIsNone(self.lp.parse_yahoo_egp_chart(empty))
+
+
+# --------------------------------------------------------------------------- #
+# v14 regression: grade_pending() UP/DOWN sign grading, NEUTRAL excluded
+# --------------------------------------------------------------------------- #
+class GradePendingV14Tests(unittest.TestCase):
+    def _grade(self, directions, move_pct):
+        """Log one prediction row per direction, all at now-25h, with a
+        price series that moves `move_pct` over the next 24h+ window."""
+        tmp = tempfile.mkdtemp(prefix="gw_graded_v14_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pred = os.path.join(tmp, "predictions.csv")
+        prices = os.path.join(tmp, "gold_prices.csv")
+        now = datetime.now(timezone.utc)
+        ts0 = now - timedelta(hours=25)
+        later_price = 6300.0 * (1.0 + move_pct / 100.0)
+        with open(prices, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["timestamp_utc", "gold_21k_sell", "usd_egp", "source"])
+            w.writerow([_ts(ts0), "6300", "50.00", "gold-price-today.com"])
+            w.writerow([_ts(ts0 + timedelta(hours=26)), f"{later_price:.2f}",
+                        "50.00", "gold-price-today.com"])
+        with open(pred, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=predictor.PRED_HEADER)
+            w.writeheader()
+            for d in directions:
+                w.writerow({"timestamp_utc": _ts(ts0),
+                            "timestamp_cairo": _ts(ts0 + timedelta(hours=3)),
+                            "final_pct": "50", "direction": d,
+                            "price_21k": "6300"})
+        orig = (predictor.PRED_PATH, predictor.CSV_PATH)
+        predictor.PRED_PATH, predictor.CSV_PATH = pred, prices
+        try:
+            predictor.grade_pending()
+            with open(pred, newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+        finally:
+            predictor.PRED_PATH, predictor.CSV_PATH = orig
+        return [(r["direction"], r["predicted_correct"],
+                 r["price_24h_later"], r["graded_at_utc"]) for r in rows]
+
+    def test_up_call_grades_by_sign(self):
+        res = self._grade(["UP"], 0.5)
+        self.assertEqual(res[0][1], "1")
+        res = self._grade(["UP"], -0.5)
+        self.assertEqual(res[0][1], "0")
+
+    def test_down_call_grades_by_sign(self):
+        res = self._grade(["DOWN"], -0.5)
+        self.assertEqual(res[0][1], "1")
+        res = self._grade(["DOWN"], 0.5)
+        self.assertEqual(res[0][1], "0")
+
+    def test_neutral_graded_for_bookkeeping_only(self):
+        res = self._grade(["UP", "NEUTRAL", "DOWN"], 0.5)
+        self.assertEqual(res[0][1], "1")            # UP on an up move
+        self.assertEqual(res[1][1], "")             # NEUTRAL: empty verdict
+        self.assertEqual(res[2][1], "0")            # DOWN on an up move
+        # ...but fully graded (no overdue backlog)
+        self.assertTrue(res[1][3], "graded_at_utc must be set")
+        self.assertEqual(res[1][2], res[0][2])      # price_24h_later filled
+
+    def test_neutral_on_tiny_move_stays_excluded(self):
+        res = self._grade(["NEUTRAL"], 0.02)
+        self.assertEqual(res[0][1], "")
+
+    def test_accuracy_excludes_neutral_rows(self):
+        tmp = tempfile.mkdtemp(prefix="gw_acc_v14_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pred = os.path.join(tmp, "predictions.csv")
+        prices = os.path.join(tmp, "gold_prices.csv")
+        now = datetime.now(timezone.utc)
+        ts0 = now - timedelta(hours=25)
+        with open(prices, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["timestamp_utc", "gold_21k_sell", "usd_egp", "source"])
+            w.writerow([_ts(ts0), "6300", "50.00", "gold-price-today.com"])
+            w.writerow([_ts(ts0 + timedelta(hours=26)), "6331", "50.00",
+                        "gold-price-today.com"])     # +0.49% move
+        with open(pred, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=predictor.PRED_HEADER)
+            w.writeheader()
+            for d in ("UP", "NEUTRAL", "DOWN"):
+                w.writerow({"timestamp_utc": _ts(ts0),
+                            "timestamp_cairo": _ts(ts0 + timedelta(hours=3)),
+                            "final_pct": "50", "direction": d,
+                            "price_21k": "6300"})
+        orig = (predictor.PRED_PATH, predictor.CSV_PATH)
+        predictor.PRED_PATH, predictor.CSV_PATH = pred, prices
+        try:
+            predictor.grade_pending()
+            acc = predictor._accuracy()
+        finally:
+            predictor.PRED_PATH, predictor.CSV_PATH = orig
+        self.assertEqual(acc["n"], 2)               # NEUTRAL excluded
+        self.assertEqual(acc["dir_n"], 2)
+        self.assertEqual(acc["hits"], 1)            # UP hit, DOWN miss
+
+    def test_legacy_flat_rows_still_graded(self):
+        res = self._grade(["FLAT"], 0.02)
+        self.assertEqual(res[0][1], "1")            # inside the dead zone
+        res = self._grade(["FLAT"], 0.5)
+        self.assertEqual(res[0][1], "0")
+
+
+# --------------------------------------------------------------------------- #
+# v14 regression: weekly Hedge calibration frozen until 120 independent days
+# --------------------------------------------------------------------------- #
+class CalibratorFreezeTests(unittest.TestCase):
+    @staticmethod
+    def _write_days(path, n_days, start=None):
+        base = start or datetime(2026, 1, 1, 15, 0, 0, tzinfo=timezone.utc)
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=predictor.PRED_HEADER)
+            w.writeheader()
+            for i in range(n_days):
+                ts = base + timedelta(days=i)
+                sign = 1.0 if i % 2 == 0 else -1.0
+                later = 6300.0 * (1.0 + 0.5 * sign / 100.0)
+                w.writerow({
+                    "timestamp_utc": _ts(ts),
+                    "timestamp_cairo": _ts(ts + timedelta(hours=3)),
+                    "final_pct": "58" if sign > 0 else "42",
+                    "direction": "UP" if sign > 0 else "DOWN",
+                    "graded_at_utc": _ts(ts + timedelta(hours=24)),
+                    "price_21k": "6300",
+                    "price_24h_later": f"{later:.2f}",
+                    "stale": f"{0.5 * sign:.3f}",
+                    "technical": f"{0.4 * sign:.3f}",
+                    "consensus": f"{0.3 * sign:.3f}",
+                    "news": f"{0.2 * sign:.3f}",
+                    "macro_xasset": f"{0.1 * sign:.3f}",
+                    "oz_mom24": f"{0.3 * sign:.3f}",
+                    "fx_mr": f"{0.2 * sign:.3f}",
+                    "gap_mr": f"{0.1 * sign:.3f}",
+                })
+
+    def _calibrate(self, n_days):
+        import daily_agent
+        tmp = tempfile.mkdtemp(prefix="gw_calfreeze_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pred = os.path.join(tmp, "predictions.csv")
+        self._write_days(pred, n_days)
+        return daily_agent.calibrate_weights_non_overlapping(
+            pred, current_weights=dict(daily_agent.DEFAULT_WEIGHTS))
+
+    def test_min_independent_days_is_120(self):
+        import daily_agent
+        self.assertEqual(daily_agent.MIN_INDEPENDENT_DAYS, 120)
+
+    def test_frozen_below_120_independent_days(self):
+        import daily_agent
+        w, applied, note = self._calibrate(100)
+        self.assertEqual(applied, [])
+        self.assertEqual(w, dict(daily_agent.DEFAULT_WEIGHTS))
+        self.assertIn("independent days", note)
+        self.assertIn("frozen", note)
+
+    def test_calibration_never_moves_shadow_groups(self):
+        import daily_agent
+        w, applied, note = self._calibrate(130)
+        self.assertTrue(applied, note)
+        self.assertAlmostEqual(sum(w.values()), 1.0, places=6)
+        for g in ("oz_mom24", "fx_mr", "gap_mr"):
+            self.assertEqual(w[g], 0.0, f"shadow group {g} must stay 0.0")
+        for g in ("stale", "technical", "consensus", "news", "macro_xasset"):
+            lo, hi = daily_agent.GROUP_BOUNDS[g]
+            self.assertTrue(lo <= w[g] <= hi, f"{g}={w[g]} outside bounds")
+        self.assertNotEqual(w["stale"], daily_agent.DEFAULT_WEIGHTS["stale"])
 
 
 if __name__ == "__main__":

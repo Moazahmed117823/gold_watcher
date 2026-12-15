@@ -34,12 +34,14 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 OFFICIAL_FX_URL = "https://open.er-api.com/v6/latest/USD"
+YF_EGP_URL = "https://query1.finance.yahoo.com/v8/finance/chart/EGP=X"
 PRIMARY_SOURCE = "gold-price-today.com"   # rows preferred over estimate rows
 GRAMS_PER_OUNCE = 31.1034768
 FORMULA_BREAK_PCT = 0.5          # |dev| beyond this = site formula changed
 REAL_REPORT_MAX_AGE_DAYS = 7     # souq reports older than this are ignored
 REAL_MATCH_WINDOW_HOURS = 12     # nearest site quote to a report, ±hours
 FX_CACHE_SECONDS = 600           # re-use one official-rate answer for 10 min
+EGP_SPIKE_LIMIT = 0.15           # reject Yahoo bars that jump > 15% vs the previous bar
 
 # Line templates per language (ar = Egyptian-friendly MSA)
 _LINES = {
@@ -114,11 +116,80 @@ def _last_row(path):
 _FX_CACHE = {"t": 0.0, "v": None}
 
 
+def parse_yahoo_egp_chart(payload):
+    """Latest intraday USD/EGP from a Yahoo v8 chart payload, or None.
+
+    Uses meta.regularMarketPrice when valid, else the latest valid close.
+    Rejects values <= 0 and bars whose close jumps more than
+    EGP_SPIKE_LIMIT (15%) versus the previous bar - those are feed
+    artifacts, not real EGP moves.
+    """
+    try:
+        results = ((payload or {}).get("chart") or {}).get("result") or []
+        r0 = results[0] or {}
+    except (AttributeError, IndexError, TypeError):
+        return None
+    meta = r0.get("meta") or {}
+    closes_raw = ((((r0.get("indicators") or {}).get("quote") or [{}])[0]
+                   .get("close")) or [])
+    closes = [float(c) for c in closes_raw
+              if isinstance(c, (int, float)) and float(c) > 0]
+    if not closes:
+        return None
+
+    # walk backwards over single-bar spikes: the latest bar whose move vs
+    # the previous bar is within +/-15% is the latest real quote
+    ref = None
+    for i in range(len(closes) - 1, 0, -1):
+        cur, prev = closes[i], closes[i - 1]
+        if prev > 0 and abs(cur / prev - 1.0) <= EGP_SPIKE_LIMIT:
+            ref = cur
+            break
+    if ref is None and len(closes) >= 2:
+        # every adjacent pair was spiky: fall back to the median level
+        ordered = sorted(closes)
+        ref = ordered[len(ordered) // 2]
+    if ref is None:
+        ref = closes[0]
+
+    price = meta.get("regularMarketPrice")
+    if isinstance(price, (int, float)) and price > 0:
+        if ref <= 0 or abs(float(price) / ref - 1.0) <= EGP_SPIKE_LIMIT:
+            return round(float(price), 4)
+    return round(ref, 4)
+
+
+def _yahoo_official_usdegp(timeout=10):
+    """Intraday official USD/EGP from Yahoo EGP=X (1h bars, 5d). None on error."""
+    resp = requests.get(YF_EGP_URL,
+                        params={"range": "5d", "interval": "1h"},
+                        headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+                        timeout=timeout)
+    resp.raise_for_status()
+    return parse_yahoo_egp_chart(resp.json())
+
+
 def official_usdegp(timeout=10):
-    """Official (interbank) USD/EGP, cached 10 min. None on any failure."""
+    """Official (interbank) USD/EGP, cached 10 min. None on any failure.
+
+    v14: the official rate is needed INTRADAY (the parallel gap drives
+    gap_mr monitoring and the forecaster), so the daily close from
+    open.er-api.com is now the FALLBACK. Primary source is the Yahoo
+    Finance v8 chart for EGP=X (1h bars): meta.regularMarketPrice or the
+    latest valid close, rejecting <= 0 values and > 15% single-bar spike
+    artifacts. Any Yahoo error (HTTP, parse, empty) falls back cleanly to
+    open.er-api.com.
+    """
     now = time.time()
     if _FX_CACHE["v"] is not None and now - _FX_CACHE["t"] < FX_CACHE_SECONDS:
         return _FX_CACHE["v"]
+    try:
+        v = _yahoo_official_usdegp(timeout=timeout)
+        if v and v > 0:
+            _FX_CACHE["t"], _FX_CACHE["v"] = now, v
+            return v
+    except Exception:  # noqa: BLE001 - fail-soft by design
+        pass
     try:
         j = requests.get(OFFICIAL_FX_URL, timeout=timeout).json()
         v = float(j["rates"]["EGP"])

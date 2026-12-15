@@ -21,12 +21,12 @@ DECIDES what, if anything, to change to improve accuracy:
                 decision: analysis (EN+AR), a small set of changes,
                 and a ready-to-send Telegram report (EN+AR).
   3. RAILS    - the runner validates everything and clamps:
-                weights per group (technical/consensus/news
-                [0.10..0.60], fx_mr [0.05..0.35]) renormalized to 1.0,
-                max move 0.10/group/day; ladder_confirm [0..6];
+                weights per group (frozen at 0.0 for the shadow groups
+                oz_mom24/fx_mr/gap_mr; the calibrator itself stays frozen
+                until 120 independent days); ladder_confirm [0..6];
                 milestone_pct [0.3..1.0]; up_threshold [55..70] /
-                down_threshold [30..45] with up >= down + 10; max 3
-                changes; nothing at all when graded calls < 15.
+                down_threshold [30..45] with up >= down + 10 (legacy alarm
+                band); max 3 changes; nothing at all when graded calls < 15.
   3b. CODE PATCH - if the agent sees concrete evidence of a CODE or DATA
                 bug (broken scraper source, wrong grading, malformed rows,
                 logic error) it may request to inspect an allowlisted file,
@@ -79,34 +79,37 @@ TUNING_LOG_PATH = os.path.join(DATA_DIR, "tuning_log.csv")
 
 TUNING_LOG_HEADER = ["date_utc", "n_graded", "before", "after",
                      "changes", "analysis"]
-GROUPS = ("oz_mom24", "technical", "consensus", "fx_mr",
-          "gap_mr", "macro_xasset", "news")
+GROUPS = ("stale", "technical", "consensus", "news", "macro_xasset",
+          "oz_mom24", "fx_mr", "gap_mr")   # last 3 are v14 shadow groups (0.0)
 ACC_WINDOW = 30
 MOVE_DEAD = 0.10       # |24h move %| below this = flat -> excluded
 SCORE_DEAD = 0.05      # |group score| below this = neutral -> excluded
 
 # ---- safety rails --------------------------------------------------------- #
 W_MIN, W_MAX = 0.10, 0.60
-# Per-group weight bounds: fx_mr is a newer, thinner signal - it may sit
-# lower (0.05) but must not dominate (0.35). Groups not listed use W_MIN/W_MAX.
+# Per-group weight bounds: shadow groups (oz_mom24/fx_mr/gap_mr) are frozen
+# at 0.0 by the calibrator, so their bounds are vestigial. stale may carry
+# up to half the weight in the frozen session, so its ceiling is generous.
 GROUP_BOUNDS = {
-    "oz_mom24": (0.15, 0.45),
+    "stale": (0.05, 0.60),
     "technical": (0.12, 0.40),
     "consensus": (0.08, 0.30),
+    "news": (0.05, 0.30),
+    "macro_xasset": (0.05, 0.25),
+    "oz_mom24": (0.15, 0.45),
     "fx_mr": (0.05, 0.30),
     "gap_mr": (0.04, 0.25),
-    "macro_xasset": (0.05, 0.25),
-    "news": (0.03, 0.15),
 }
-W_MAX_MOVE = 0.02      # v13: max weight drift per group per calibration (prevents whiplash)
+W_MAX_MOVE = 0.02      # max weight drift per group per calibration (prevents whiplash)
 KNOB_RANGES = {"ladder_confirm": (0.0, 6.0), "milestone_pct": (0.3, 1.0)}
 THRESH_RANGES = {"up_threshold": (55.0, 70.0), "down_threshold": (30.0, 45.0)}
 MAX_CHANGES = 3
 MIN_GRADED_FOR_CHANGES = 15
-MIN_INDEPENDENT_DAYS = 30
+MIN_INDEPENDENT_DAYS = 120   # v14: weights stay frozen until 120 independent days
 DEFAULT_WEIGHTS = {
-    "oz_mom24": 0.25, "technical": 0.22, "consensus": 0.15,
-    "fx_mr": 0.15, "gap_mr": 0.08, "macro_xasset": 0.10, "news": 0.05,
+    "stale": 0.10, "technical": 0.275, "consensus": 0.275,
+    "news": 0.20, "macro_xasset": 0.15,
+    "oz_mom24": 0.0, "fx_mr": 0.0, "gap_mr": 0.0,
 }
 DEFAULT_KNOBS = {"ladder_confirm": 2.0, "milestone_pct": 0.5}
 DEFAULT_THRESHOLDS = {"up_threshold": 62, "down_threshold": 35}
@@ -141,45 +144,56 @@ SYS_PROMPT = (
     "found, what you changed and why (or why nothing changed).\n"
     "\n"
     "WHAT YOU MAY CHANGE (the runner clamps everything):\n"
-    "- DO NOT propose 'weight' changes: global signal weights across the 7 "
-    "groups (oz_mom24, technical, consensus, fx_mr, gap_mr, macro_xasset, "
-    "news) are calibrated deterministically once per week (Sundays) on "
-    "non-overlapping days (+/-0.02 max drift) and shifted intraday by "
-    "regime_engine.py. Any LLM weight proposal is ignored by the runner.\n"
+    "- DO NOT propose 'weight' changes: global signal weights across the 8 "
+    "groups (stale, technical, consensus, news, macro_xasset, plus shadow "
+    "groups oz_mom24, fx_mr, gap_mr at weight 0.0) are owned by the "
+    "deterministic weekly Hedge calibrator, which stays FROZEN until 120 "
+    "independent days of graded rows accumulate (calibration_mode "
+    "v14_frozen_until_120d) and then shifts at most +/-0.02 per group. Any "
+    "LLM weight proposal is ignored by the runner.\n"
     '- {"type": "knob", "name": "ladder_confirm", "value": x} in [0..6] - '
     "anti-twitch confirm points: raise if alarms keep missing, lower only "
     "if alarms earn trust.\n"
     '- {"type": "knob", "name": "milestone_pct", "value": x} in [0.3..1.0] '
     "- sell-window sensitivity above the day's average price.\n"
     '- {"type": "threshold", "name": "up_threshold"|"down_threshold", '
-    '"value": x} in [55..70]/[30..45] with up >= down + 10 - the FLAT band; '
-    "HIGH-IMPACT: changes how often the gauge commits to a direction AND "
-    "where the alarm ladder rungs sit (they follow the band edge), change "
-    "rarely and at most 2 points per day.\n"
+    '"value": x} in [55..70]/[30..45] with up >= down + 10 - the LEGACY '
+    "alarm band (v14 direction calls gate on the quantile tau instead, so "
+    "these only shape the fallback alarm rungs); change rarely and at most "
+    "2 points per day.\n"
     "\n"
     "HARD RULES (enforced by the runner anyway):\n"
     "- If graded calls < 15 you may NOT change anything - report only.\n"
     "- At most 3 changes per day; 0-1 is usually right.\n"
-    "- Direction accuracy on UP/DOWN calls matters most; FLAT quality "
-    "second; strict includes the landing window, so treat it as the harsh "
-    "lens.\n"
-    "- v13 decomposes prediction into 7 signals: oz_mom24 (global XAU "
-    "24h momentum), technical (active-hours local 21K EGP), consensus "
-    "(TradingView MTF), fx_mr (Sagha USD/EGP 24h mean-reversion), gap_mr "
-    "(local fair-value premium z-score), macro_xasset (DXY/US10Y/GDX/GLD), "
-    "and news (capped). regime_engine.py shifts weights dynamically across "
-    "the 5 real regimes: normal_cairo / overnight_catchup / "
-    "london_ny_overlap / fx_stress / tier1_event.\n"
+    "- Direction accuracy on UP/DOWN calls matters most; NEUTRAL rows are "
+    "graded for bookkeeping but excluded from both accuracy scores; strict "
+    "includes the landing window, so treat it as the harsh lens.\n"
+    "- v14 decomposes prediction into 8 signals: stale (self-gating Sagha "
+    "catch-up gap: log(ounce now / ounce at last reprice), vol-normalized, "
+    "resets to 0 the moment the Sagha reprices), technical (active-hours "
+    "local 21K EGP: SMA10/30 gap + 48h return via tanh(z/2)), consensus "
+    "(TradingView MTF), macro_xasset (DXY + US10Y only), and news (capped); "
+    "oz_mom24 / fx_mr / gap_mr stay computed and logged at weight 0.0 as "
+    "live shadow monitoring. regime_engine.py picks one of TWO session "
+    "states by UTC hour: frozen (23:00-08:59, stale 0.50 leads, trend "
+    "family split 0.125/0.125) and open (09:00-22:59, technical/consensus "
+    "0.275 each, stale 0.10). The merged raw score is then SHRUNK by the "
+    "Sagha spread factor k = min(1, median_30d_spread / current_spread) and "
+    "by event_shrink = 0.5 within +/-2h of a tier-1 event; the call is UP "
+    "(final >= tau), DOWN (final <= -tau) or NEUTRAL, where tau is the "
+    "median |raw_score| of the trailing 60 days (pre-shrink) - there is no "
+    "FLAT band and no Monday/morning dampener any more.\n"
     "- Focus your daily changes only on knobs (ladder_confirm, milestone_pct) "
-    "and FLAT thresholds (up_threshold, down_threshold) when clearly backed "
-    "by accuracy/alarm data.\n"
+    "and the legacy alarm thresholds (up_threshold, down_threshold) when "
+    "clearly backed by accuracy/alarm data.\n"
     "- Do not flip-flop: check tuning_history; undo yesterday's move only "
     "with fresh evidence.\n"
     "\n"
-    "GRADING RULES (for interpretation): strict = right direction with the "
-    "move measured 24h later; a FLAT call counts correct only if the price "
-    "moved within +/-0.1% and the gauge was near 50; direction score = "
-    "UP/DOWN calls only, sign of the move.\n"
+    "GRADING RULES (for interpretation): strict = scorable rows only "
+    "(predicted_correct 0/1); direction score = UP/DOWN calls only, sign of "
+    "the move; NEUTRAL rows carry predicted_correct = '' (bookkeeping only, "
+    "excluded from both scores); historical FLAT rows keep the v13 rule "
+    "(correct only within the +/-0.1% dead zone).\n"
     "\n"
     "OUTPUT - reply with ONLY a JSON object, no markdown:\n"
     "{\n"
@@ -324,8 +338,12 @@ def accuracy_section():
     def strict(rows):
         if not rows:
             return None
-        h = sum(1 for r in rows if r.get("predicted_correct") == "1")
-        return {"hits": h, "n": len(rows), "pct": round(100.0 * h / len(rows))}
+        scorable = [r for r in rows
+                    if (r.get("predicted_correct") or "") in ("0", "1")]
+        if not scorable:
+            return None
+        h = sum(1 for r in scorable if r.get("predicted_correct") == "1")
+        return {"hits": h, "n": len(scorable), "pct": round(100.0 * h / len(scorable))}
 
     def direction(rows):
         dn = dh = 0
@@ -355,6 +373,8 @@ def accuracy_section():
     by_day = {}
     for r in graded:
         day = r["graded_at_utc"][:10]
+        if (r.get("predicted_correct") or "") not in ("0", "1"):
+            continue                  # NEUTRAL rows: bookkeeping only
         d = by_day.setdefault(day, {"n": 0, "hits": 0})
         d["n"] += 1
         d["hits"] += 1 if r.get("predicted_correct") == "1" else 0
@@ -367,6 +387,8 @@ def accuracy_section():
             "dir_recent": direction(graded[-ACC_WINDOW:]),
             "flat": flat_q(graded),
             "total_graded": len(graded),
+            "total_scorable": sum(1 for r in graded
+                                  if (r.get("predicted_correct") or "") in ("0", "1")),
             "by_grading_day": recent_days}
 
 
@@ -433,9 +455,10 @@ def recent_rows_section(k=8):
     for r in graded:
         out.append({c: r.get(c) for c in
                     ("timestamp_utc", "final_pct", "direction", "regime",
-                     "technical", "consensus", "news", "fx_mr", "oz_mom24",
-                     "gap_mr", "macro_xasset", "price_21k",
-                     "price_24h_later", "predicted_correct")})
+                     "stale", "technical", "consensus", "news", "fx_mr",
+                     "oz_mom24", "gap_mr", "macro_xasset", "spread_k",
+                     "raw_score", "price_21k", "price_24h_later",
+                     "predicted_correct")})
     return out
 
 
@@ -495,12 +518,15 @@ def _clamp(v, lo, hi):
 def calibrate_weights_non_overlapping(pred_path=PRED_PATH, current_weights=None,
                                       min_days=MIN_INDEPENDENT_DAYS,
                                       anchor_hour_utc=15, shrinkage=0.30):
-    """v13 deterministic weekly Hedge weight calibration on non-overlapping 24h rows.
+    """v14 deterministic weekly Hedge weight calibration on non-overlapping 24h rows.
 
     Picks at most 1 graded prediction per calendar day (closest to anchor_hour_utc)
     so effective sample size N_eff equals true independent days instead of
-    overlapping hourly rows. Caps per-group drift to +/-W_MAX_MOVE (0.02) and
-    shrinks 30% back toward DEFAULT_WEIGHTS.
+    overlapping hourly rows. Weights stay FROZEN until `min_days` (120 in
+    v14) independent days accumulate. Caps per-group drift to +/-W_MAX_MOVE
+    (0.02) and shrinks 30% back toward DEFAULT_WEIGHTS. Groups whose current
+    weight is 0.0 (the v14 shadow groups oz_mom24 / fx_mr / gap_mr) are
+    NEVER touched - they stay shadow-logged at 0.0 forever.
     """
     cur = dict(current_weights or DEFAULT_WEIGHTS)
     rows = [r for r in _read_csv(pred_path) if r.get("graded_at_utc")]
@@ -516,13 +542,16 @@ def calibrate_weights_non_overlapping(pred_path=PRED_PATH, current_weights=None,
             by_day[day] = (dist, r)
     indep = [v[1] for _, v in sorted(by_day.items())]
     if len(indep) < min_days:
-        return cur, [], f"only {len(indep)} independent days (< {min_days}) -> no weight shift"
+        return cur, [], (f"only {len(indep)} independent days "
+                         f"(< {min_days}) -> weights frozen")
 
     # Compute exponentially-weighted directional accuracy per group
     eta = 0.35
     updated = dict(cur)
     applied = []
     for g in GROUPS:
+        if cur.get(g, 0.0) <= 0.0:
+            continue          # v14 shadow group: frozen at 0.0 forever
         w_sum, hit_sum, n = 0.0, 0.0, 0
         for idx, r in enumerate(indep):
             try:
@@ -803,8 +832,9 @@ def apply_tuning(new_weights, new_knobs, new_thresholds, applied, decisions,
             existing_meta = {}
     payload = {
         "updated_utc": now_utc_str(),
-        "version": existing_meta.get("version", "13.1"),
-        "calibration_mode": existing_meta.get("calibration_mode", "weekly_non_overlapping_hedge"),
+        "version": existing_meta.get("version", "14.0"),
+        "calibration_mode": existing_meta.get("calibration_mode",
+                                              "v14_frozen_until_120d"),
         "weights": new_weights,
         "knobs": new_knobs,
         "thresholds": new_thresholds,

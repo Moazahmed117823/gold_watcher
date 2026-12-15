@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """
-Technical signal engine for Egypt gold prices (v13).
+Technical signal engine for Egypt gold prices (v14).
 ====================================================
 Reads data/gold_prices.csv (produced by scraper.py) and computes technical
 indicators on the 21K sell series (Egypt's most-traded karat), falling back
 to 24K if 21K is unavailable.
 
-v13 upgrade:
-  - Active-hours filter: Cairo's El Sagha market is frozen from 23:00 to
-    07:59 UTC (01:00-09:59 Cairo) with 0.000% hourly movement. Computing
-    SMA/RSI/Bollinger on active trading hours (08:00-22:59 UTC) eliminates
-    overnight flat-row distortion and raised 24h directional accuracy from
-    56.6% to 59.2% in walk-forward testing.
+v14 upgrade (walk-forward-verified streamlining):
+  - Active-hours filter kept: Cairo's El Sagha market is frozen from 23:00
+    to 07:59 UTC (01:00-09:59 Cairo) with 0.000% hourly movement, so only
+    active trading hours (08:00-22:59 UTC) are scored.
+  - RSI and Bollinger DROPPED from the score (RSI duplicated momentum;
+    Bollinger faded the trend). The score is now two equal
+    volatility-normalized components via math.tanh(z / 2.0):
+      1. SMA10-vs-SMA30 gap (as % of SMA30) normalized by the trailing
+         stdev of that gap series (floor 0.002);
+      2. ret48 = log(last / price_48h_active_ago) (~30 active rows =
+         ~2 Cairo days) normalized by its trailing stdev (floor 0.005).
   - Also exposes latest 18K and 24K sell prices in `indicators` so Telegram
     reports can display 21K and 18K side-by-side.
 
@@ -30,12 +35,19 @@ CSV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "data", "gold_prices.csv")
 
 PRICE_COLUMNS = ["gold_21k_sell", "gold_24k_sell"]
-W_SMA_CROSS, W_RSI, W_MOMENTUM, W_BOLLINGER = 0.30, 0.25, 0.30, 0.15
 PRIMARY_SOURCE = "gold-price-today.com"
 
 # Cairo El Sagha active hours in UTC (08:00-22:59 UTC = 10:00-00:59 Cairo EET)
 ACTIVE_UTC_START = 8
 ACTIVE_UTC_END = 22
+
+# v14 vol-normalization: trailing stdev windows (60 days) and floors.
+# ~15 active rows per Cairo day; 48 active rows ~= 3 Cairo days.
+TRAILING_CAP_ACTIVE = 15 * 60
+TRAILING_CAP_RAW = 24 * 60
+SMA_GAP_SIGMA_FLOOR = 0.002
+RET48_SIGMA_FLOOR = 0.005
+MIN_SIGMA_SAMPLES = 5
 
 
 def _utc_hour(ts_str):
@@ -153,21 +165,6 @@ def stdev(values, n):
     return math.sqrt(var)
 
 
-def rsi(values, n=14):
-    """Classic RSI over the last n changes. Returns None if not enough data."""
-    if len(values) < n + 1:
-        return None
-    deltas = [values[i] - values[i - 1] for i in range(len(values) - n, len(values))]
-    gains = [max(d, 0.0) for d in deltas]
-    losses = [max(-d, 0.0) for d in deltas]
-    avg_gain = sum(gains) / n
-    avg_loss = sum(losses) / n
-    if avg_loss == 0:
-        return 100.0 if avg_gain > 0 else 50.0
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
-
-
 def pct_change(values, n):
     """% change over the last n steps (None if unavailable)."""
     if len(values) <= n or values[-n] == 0:
@@ -179,8 +176,46 @@ def clip(x, lo=-1.0, hi=1.0):
     return max(lo, min(hi, x))
 
 
+def _sma_series(values, n):
+    """Sliding SMA over `values` for every index >= n-1 (running sum, O(rows)).
+
+    Returns a list aligned with `values`; entries before n-1 are None."""
+    out = [None] * len(values)
+    if len(values) < n:
+        return out
+    running = sum(values[:n])
+    out[n - 1] = running / n
+    for i in range(n, len(values)):
+        running += values[i] - values[i - n]
+        out[i] = running / n
+    return out
+
+
+def _trailing_sigma(vals, cap):
+    """Stdev of the last `cap` non-None values; None when history is thin."""
+    window = [v for v in vals[-cap:] if v is not None]
+    if len(window) < MIN_SIGMA_SAMPLES:
+        return None
+    mean = sum(window) / len(window)
+    var = sum((v - mean) ** 2 for v in window) / len(window)
+    return math.sqrt(var)
+
+
+def _tanh_z(value, sigma, floor):
+    """tanh(z / 2) with the sigma floored; 0.0 when the value is missing."""
+    if value is None:
+        return 0.0, None
+    s = max(sigma if sigma is not None else floor, floor)
+    z = value / s
+    return math.tanh(z / 2.0), z
+
+
 def compute_score(csv_path=CSV_PATH, prefer_primary=True, active_hours_only=True):
-    """Full active-hours technical score in [-1, +1] + indicator breakdown."""
+    """Full active-hours technical score in [-1, +1] + indicator breakdown.
+
+    v14: two equal vol-normalized components (SMA10/30 gap + 48h log
+    return), each mapped through tanh(z / 2). RSI and Bollinger were
+    dropped (they duplicated momentum / faded the trend)."""
     column, series = load_series(csv_path, prefer_primary=prefer_primary,
                                  active_hours_only=active_hours_only)
     values = [p for _, p in series]
@@ -191,48 +226,40 @@ def compute_score(csv_path=CSV_PATH, prefer_primary=True, active_hours_only=True
     # Active-hours windows: 15 active rows ≈ 1 Cairo trading day, 105 ≈ 7 days
     w_fast, w_slow = (10, 30) if active_hours_only else (20, 50)
     w_1d, w_7d = (15, 105) if active_hours_only else (24, 168)
+    w_ret = 30 if active_hours_only else 48      # ~48h of trading history
+    cap = TRAILING_CAP_ACTIVE if active_hours_only else TRAILING_CAP_RAW
 
-    # 1) SMA crossover
+    # 1) SMA10-vs-SMA30 gap, vol-normalized over its own trailing series
     sma_fast, sma_slow = sma(values, w_fast), sma(values, w_slow)
-    sma_score, sma_detail = 0.0, "n/a"
-    if sma_fast is not None and sma_slow is not None and sma_slow != 0:
-        gap = (sma_fast - sma_slow) / sma_slow * 100.0
-        sma_score = clip(gap / 0.8)
-        sma_detail = f"SMA{w_fast}/{w_slow} {gap:+.2f}%"
+    sma10_series = _sma_series(values, w_fast)
+    sma30_series = _sma_series(values, w_slow)
+    gaps = [None] * n
+    for i in range(n):
+        if sma10_series[i] is not None and sma30_series[i]:
+            gaps[i] = (sma10_series[i] - sma30_series[i]) / sma30_series[i]
+    gap_sigma = _trailing_sigma(gaps, cap)
+    sma_comp, z_sma = _tanh_z(gaps[-1], gap_sigma, SMA_GAP_SIGMA_FLOOR)
+    gap_pct = gaps[-1] * 100.0 if gaps[-1] is not None else None
+    sma_detail = (f"SMA{w_fast}/{w_slow} {gap_pct:+.2f}% (z {z_sma:+.2f})"
+                  if gap_pct is not None else "SMA n/a")
 
-    # 2) RSI(14)
-    r = rsi(values)
-    rsi_score, rsi_detail = 0.0, "n/a"
-    if r is not None:
-        rsi_score = clip((r - 50.0) / 30.0)
-        if r >= 75:
-            rsi_score = min(rsi_score, 0.2)
-        elif r <= 25:
-            rsi_score = max(rsi_score, -0.2)
-        rsi_detail = f"RSI {r:.0f}"
+    # 2) 48h log return, vol-normalized over its own trailing series
+    rets = [None] * n
+    for i in range(w_ret, n):
+        if values[i - w_ret] > 0 and values[i] > 0:
+            rets[i] = math.log(values[i] / values[i - w_ret])
+    ret_sigma = _trailing_sigma(rets, cap)
+    ret_comp, z_ret = _tanh_z(rets[-1], ret_sigma, RET48_SIGMA_FLOOR)
+    ret_pct = (math.exp(rets[-1]) - 1.0) * 100.0 if rets[-1] is not None else None
+    ret_detail = (f"ret{w_ret}r {ret_pct:+.2f}% (z {z_ret:+.2f})"
+                  if ret_pct is not None else "ret n/a")
 
-    # 3) Momentum (1 active day dominant, 7d secondary)
+    # momentum kept for the indicators dict only (display / digests)
     m24 = pct_change(values, min(w_1d, n - 1))
     m168 = pct_change(values, min(w_7d, n - 1))
-    mom_score, mom_detail = 0.0, "n/a"
-    if m24 is not None:
-        mom_score = 0.7 * clip(m24 / 1.0)
-        mom_detail = f"1d {m24:+.2f}%"
-        if m168 is not None:
-            mom_score += 0.3 * clip(m168 / 3.0)
-            mom_detail += f", 7d {m168:+.2f}%"
 
-    # 4) Bollinger band position (20 active rows)
-    s20, sd = sma(values, 20), stdev(values, 20)
-    bol_score, bol_detail = 0.0, "n/a"
-    if s20 is not None and sd and sd > 0:
-        z = (last - s20) / (2.0 * sd)
-        bol_score = clip(-z)
-        bol_detail = f"Boll {z:+.2f}"
-
-    score = (W_SMA_CROSS * sma_score + W_RSI * rsi_score +
-             W_MOMENTUM * mom_score + W_BOLLINGER * bol_score)
-    detail = f"{sma_detail} | {rsi_detail} | {mom_detail} | {bol_detail}"
+    score = 0.5 * sma_comp + 0.5 * ret_comp
+    detail = f"{sma_detail} | {ret_detail}"
     return {
         "group": "technical",
         "score": round(clip(score), 3),
@@ -241,7 +268,7 @@ def compute_score(csv_path=CSV_PATH, prefer_primary=True, active_hours_only=True
         "indicators": {
             "column": column, "last": last, "last_18k": karats.get("18k"),
             "last_24k": karats.get("24k"), "rows": n,
-            "sma20": sma_fast, "sma50": sma_slow, "rsi14": r,
+            "sma20": sma_fast, "sma50": sma_slow,
             "mom_24h_pct": m24, "mom_7d_pct": m168,
             "active_hours_only": active_hours_only,
         },
