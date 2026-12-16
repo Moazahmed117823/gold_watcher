@@ -1,24 +1,24 @@
 {
-  "updated_utc": "2026-12-15 14:30:00",
+  "updated_utc": "2026-12-16 09:26:17",
   "version": "14.0",
   "calibration_mode": "v14_frozen_until_120d",
   "weights": {
-    "stale": 0.10,
+    "stale": 0.1,
     "technical": 0.275,
     "consensus": 0.275,
-    "news": 0.20,
+    "news": 0.2,
     "macro_xasset": 0.15,
     "oz_mom24": 0.0,
     "fx_mr": 0.0,
     "gap_mr": 0.0
   },
   "knobs": {
-    "ladder_confirm": 2.0,
+    "ladder_confirm": 6.0,
     "milestone_pct": 0.5
   },
   "thresholds": {
-    "up_threshold": 62.0,
+    "up_threshold": 63,
     "down_threshold": 35.0
   },
-  "last_change_reason": "v14.0 walk-forward-verified redesign: stale-led active family (10/27.5/27.5/20/15), oz_mom24+fx_mr+gap_mr frozen at 0.0 as shadow-logged groups, weight calibration frozen until 120 independent days, quantile tau gate replaces the FLAT band, ladder_confirm reset to the shipped 2.0 after the tau-rung redesign."
+  "last_change_reason": "Accuracy 54% with 1324 graded, alarm hit 44%. Ladder_confirm 6.0 seems low for current volatility; raising it should cut false alarms. Up_threshold 62.0 is high relative to alarm rate; tightening to 63.0 may improve precision."
 }
