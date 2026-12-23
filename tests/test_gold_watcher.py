@@ -213,8 +213,8 @@ class DirectionMappingTests(unittest.TestCase):
             0.12)
 
     def test_ladder_derives_from_thresholds(self):
-        self.assertEqual(predictor.LADDER_UP, (62, 69, 76))
-        self.assertEqual(predictor.LADDER_DOWN, (35, 28, 21))
+        self.assertEqual(predictor.LADDER_UP, (62, 67, 72))
+        self.assertEqual(predictor.LADDER_DOWN, (35, 30, 25))
 
     def test_legacy_band_defaults_pinned(self):
         # the fallback alarm band rails stay at 62/35
@@ -223,9 +223,9 @@ class DirectionMappingTests(unittest.TestCase):
 
 
 class GaugeAlarmBandTests(unittest.TestCase):
-    """v14: rungs derive from the ACTIVE tau band edges (50 +/- 50*tau).
-    With the default tau 0.12 the edges are 56/44; up rungs (56, 63, 70),
-    down rungs (44, 37, 30). A NEUTRAL-zone gauge must never ring."""
+    """v14.1: rungs derive from the ACTIVE tau band edges (50 +/- 50*tau).
+    With the default tau 0.12 the edges are 56/44; up rungs (56, 61, 66),
+    down rungs (44, 39, 34). A NEUTRAL-zone gauge must never ring."""
 
     TAU_UP, TAU_DN = 56, 44          # display edges for tau = 0.12
 
@@ -296,8 +296,8 @@ class GaugeAlarmBandTests(unittest.TestCase):
         up = predictor._ladder(self.TAU_UP, predictor.LADDER_OFFSETS)
         dn = predictor._ladder(self.TAU_DN,
                                tuple(-o for o in predictor.LADDER_OFFSETS))
-        self.assertEqual(up, (56, 63, 70))
-        self.assertEqual(dn, (44, 37, 30))
+        self.assertEqual(up, (56, 61, 66))
+        self.assertEqual(dn, (44, 39, 34))
         self.assertTrue(all(r <= 70 for r in up))
         self.assertTrue(all(r >= 30 for r in dn))
 
@@ -511,9 +511,9 @@ class V12BugfixRegressionTests(unittest.TestCase):
                     self.assertTrue(all(g > 0 for g in gaps))
                 else:
                     self.assertTrue(all(g < 0 for g in gaps))
-            # unclamped they would be (70,77,84) and (30,23,16)
-            self.assertEqual(predictor.LADDER_UP, (70, 77, 84))
-            self.assertEqual(predictor.LADDER_DOWN, (30, 23, 16))
+            # unclamped they would be (70,75,80) and (30,25,20)
+            self.assertEqual(predictor.LADDER_UP, (70, 75, 80))
+            self.assertEqual(predictor.LADDER_DOWN, (30, 25, 20))
         finally:
             (predictor.UP_THRESHOLD, predictor.DOWN_THRESHOLD,
              predictor.LADDER_UP, predictor.LADDER_DOWN) = orig
@@ -1416,13 +1416,14 @@ class PredictorAlarmLocalizationTests(unittest.TestCase):
         res = predictor.detect_gauge_alarm(33, 6300, persist=False,
                                            up_th=66, dn_th=31)
         self.assertIsNone(res)
-        # ...but a genuine crossing of the DYNAMIC down rung 31 still rings
+        # ...but a genuine crossing to 30 rings (v14.1 clamps ladder_down to
+        # lo=30, so dn_th=31 yields (31, 30) and 30 hits the lowest rung)
         self._add_run(33)
         res2 = predictor.detect_gauge_alarm(30, 6300, persist=False,
                                             up_th=66, dn_th=31)
         self.assertIsNotNone(res2)
         self.assertEqual(res2["side"], "down")
-        self.assertEqual(res2["rung"], 31)
+        self.assertEqual(res2["rung"], 30)
         ar = "\n".join(predictor.render_alarm(res2, "ar"))
         self.assertNotIn("rough estimate", ar)
         self.assertIn("تقدير مبدئي", ar)
@@ -2210,6 +2211,179 @@ class CalibratorFreezeTests(unittest.TestCase):
             lo, hi = daily_agent.GROUP_BOUNDS[g]
             self.assertTrue(lo <= w[g] <= hi, f"{g}={w[g]} outside bounds")
         self.assertNotEqual(w["stale"], daily_agent.DEFAULT_WEIGHTS["stale"])
+
+
+class V14_1BugfixTests(unittest.TestCase):
+    """Regression tests for v14.1 audit fixes."""
+
+    def test_ladder_clamped_to_display_cap_at_high_tau(self):
+        up = predictor._ladder(62, predictor.LADDER_OFFSETS, lo=30, hi=70)
+        dn = predictor._ladder(38, tuple(-o for o in predictor.LADDER_OFFSETS),
+                               lo=30, hi=70)
+        self.assertEqual(up, (62, 67, 70))
+        self.assertEqual(dn, (38, 33, 30))
+
+    def test_zone_uses_explicit_tau_ladder(self):
+        tau_up = (58, 63, 68)
+        tau_dn = (42, 37, 32)
+        self.assertEqual(
+            predictor._zone(58, ladder_up=tau_up, ladder_down=tau_dn),
+            ("up", 0))
+        self.assertEqual(
+            predictor._zone(68, ladder_up=tau_up, ladder_down=tau_dn),
+            ("up", 2))
+        self.assertEqual(
+            predictor._zone(42, ladder_up=tau_up, ladder_down=tau_dn),
+            ("down", 0))
+        self.assertIsNone(
+            predictor._zone(50, ladder_up=tau_up, ladder_down=tau_dn))
+
+    def test_confidence_label_ignores_shadow_groups(self):
+        groups = [
+            {"group": "stale", "score": -0.3, "weight": 1.0},
+            {"group": "technical", "score": -0.5, "weight": 1.0},
+            {"group": "consensus", "score": -0.4, "weight": 1.0},
+            {"group": "fx_mr", "score": 0.9, "weight": 1.0},   # shadow
+            {"group": "oz_mom24", "score": 0.8, "weight": 1.0},  # shadow
+        ]
+        eff_w = {"stale": 0.2, "technical": 0.4, "consensus": 0.4,
+                 "fx_mr": 0.0, "oz_mom24": 0.0}
+        self.assertEqual(predictor.confidence_label(groups, eff_w=eff_w), "strong")
+        self.assertEqual(predictor.confidence_label(groups), "low")
+
+    def test_verify_level_rejects_unknown_units(self):
+        import news_reader
+        body = "Gold touched 6,350 EGP/gram and 3,800 USD/ounce and 50,000 EGP."
+        self.assertTrue(news_reader.verify_level(6350, "EGP/gram", body))
+        self.assertTrue(news_reader.verify_level(3800, "USD/ounce", body))
+        for bad_unit in ("EGP/ounce", "USD/coin", "EGP", "", None):
+            self.assertFalse(news_reader.verify_level(6350, bad_unit, body),
+                             f"expected rejection for unit={bad_unit!r}")
+
+    def test_summarize_levels_filters_invalid_units(self):
+        tmp = tempfile.mkdtemp(prefix="gw_lvls_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "levels_history.csv")
+        now_s = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(predictor.LEVELS_HEADER)
+            w.writerow([now_s, "6350", "EGP/gram", "resistance", "ok"])
+            w.writerow([now_s, "190000", "EGP/ounce", "target", "bad"])
+            w.writerow([now_s, "4000", "USD/coin", "target", "bad"])
+            w.writerow([now_s, "50000", "", "support", "bad"])
+        orig = predictor.LEVELS_PATH
+        predictor.LEVELS_PATH = path
+        try:
+            parts = predictor.summarize_levels(6000, "en")
+        finally:
+            predictor.LEVELS_PATH = orig
+        self.assertEqual(len(parts), 1)
+        self.assertIn("6,350", parts[0])
+
+    def test_daily_agent_ladder_confirm_bounds_and_step(self):
+        import daily_agent
+        self.assertEqual(daily_agent.KNOB_RANGES["ladder_confirm"], (0.5, 4.0))
+        self.assertEqual(daily_agent.KNOB_MAX_STEP["ladder_confirm"], 1.0)
+        self.assertIn("[0.5..4.0]", daily_agent.SYS_PROMPT)
+        # jump from 2.0 -> 4.0 gets capped to 3.0 (+/-1.0/day)
+        decisions = {"changes": [{"type": "knob", "name": "ladder_confirm",
+                                  "value": 4.0}]}
+        _w, k, _t, applied, _n = daily_agent.validate_changes(
+            decisions, {"accuracy": {"total_graded": 100}},
+            dict(daily_agent.DEFAULT_WEIGHTS),
+            {"ladder_confirm": 2.0, "milestone_pct": 0.5},
+            dict(daily_agent.DEFAULT_THRESHOLDS))
+        self.assertEqual(k["ladder_confirm"], 3.0)
+        self.assertEqual(applied[0]["to"], 3.0)
+        # out-of-range starting value (6.0) still clamps back into [0.5, 4.0]
+        _w, k2, _t, _a, _n = daily_agent.validate_changes(
+            {"changes": [{"type": "knob", "name": "ladder_confirm", "value": 2.0}]},
+            {"accuracy": {"total_graded": 100}},
+            dict(daily_agent.DEFAULT_WEIGHTS),
+            {"ladder_confirm": 6.0, "milestone_pct": 0.5},
+            dict(daily_agent.DEFAULT_THRESHOLDS))
+        self.assertEqual(k2["ladder_confirm"], 4.0)
+
+    def test_daily_agent_load_tuning_accepts_zero_weights(self):
+        import daily_agent
+        tmp = tempfile.mkdtemp(prefix="gw_tzero_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "tuning.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"weights": {"stale": 0.0, "technical": 0.5,
+                                   "consensus": 0.5}}, fh)
+        orig_tp, orig_dw = daily_agent.TUNING_PATH, daily_agent.DEFAULT_WEIGHTS
+        daily_agent.TUNING_PATH = path
+        daily_agent.DEFAULT_WEIGHTS = {
+            **orig_dw, "stale": 0.10, "technical": 0.45, "consensus": 0.45}
+        try:
+            w, _k, _t = daily_agent._load_tuning()
+        finally:
+            daily_agent.TUNING_PATH, daily_agent.DEFAULT_WEIGHTS = orig_tp, orig_dw
+        self.assertEqual(w["stale"], 0.0)
+
+    def test_maybe_force_review_handles_none_decisions(self):
+        import daily_agent
+        orig_env = {k: os.environ.get(k) for k in ("FORCE_CODE_REVIEW", "FORCE_FOCUS")}
+        os.environ["FORCE_CODE_REVIEW"] = "real_prices.py"
+        os.environ["FORCE_FOCUS"] = "p21"
+        try:
+            out = daily_agent.maybe_force_review(None)
+        finally:
+            for k, v in orig_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertIsInstance(out, dict)
+        self.assertEqual(out["code_review"]["files"], ["real_prices.py"])
+
+    def test_telegram_poll_once_breaks_on_first_failure(self):
+        import telegram_bot
+        calls = []
+        updates = [
+            {"update_id": 10},
+            {"update_id": 11},
+            {"update_id": 12},
+        ]
+
+        def fake_api(_token, method, payload=None, params=None):
+            calls.append((method, params))
+            return {"result": updates}
+
+        def fake_handle(u, _token):
+            if u["update_id"] == 11:
+                raise RuntimeError("transient boom")
+            return True
+
+        orig_api, orig_h = telegram_bot._api, telegram_bot.handle_update
+        orig_tok = os.environ.get("TELEGRAM_BOT_TOKEN")
+        telegram_bot._api = fake_api
+        telegram_bot.handle_update = fake_handle
+        os.environ["TELEGRAM_BOT_TOKEN"] = "fake"
+        try:
+            n = telegram_bot.poll_once()
+        finally:
+            telegram_bot._api, telegram_bot.handle_update = orig_api, orig_h
+            if orig_tok is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = orig_tok
+        self.assertEqual(n, 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][1]["offset"], 11)  # ack only update 10
+
+    def test_real_prices_rejects_non_positive_price(self):
+        import subprocess
+        for bad in ("0", "-100"):
+            r = subprocess.run(
+                [sys.executable,
+                 os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                              "real_prices.py"),
+                 "--21k", bad],
+                capture_output=True, text=True, check=False)
+            self.assertNotEqual(r.returncode, 0, f"--21k {bad} should fail")
 
 
 if __name__ == "__main__":

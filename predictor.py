@@ -230,9 +230,9 @@ TELEGRAM_DEFAULT_LANG = (os.environ.get("TELEGRAM_LANG", "en").strip().lower()
 # meant. Rungs sit a fixed offset BEYOND the tau band edge (so the NEUTRAL
 # zone itself never rings), and each rings once per Cairo day on the run it
 # crosses (fresh), guarded by the anti-twitch confirmation rule
-# (LADDER_CONFIRM). v14: the display gauge is capped to [30, 70], so the
-# offsets stop at +/-14 - every rung stays reachable.
-LADDER_OFFSETS = (0, 7, 14)   # points beyond the tau band edge
+# (LADDER_CONFIRM). v14.1: the display gauge is capped to [30, 70], so the
+# offsets stop at +/-10 and detect_gauge_alarm() clamps rungs to [30, 70].
+LADDER_OFFSETS = (0, 5, 10)   # points beyond the tau band edge
 
 
 def _ladder(base, offsets, lo=2, hi=98):
@@ -809,9 +809,18 @@ def merge(groups, weight_map=None):
 # shrink (0.5 within +/-2h of tier-1 events) and the quantile tau gate.
 
 
-def confidence_label(groups):
-    """Agreement heuristic: same sign everywhere -> strong, spread -> low."""
-    scores = [g["score"] for g in groups if g.get("weight", 0) > 0]
+def confidence_label(groups, eff_w=None):
+    """Agreement heuristic: same sign everywhere -> strong, spread -> low.
+
+    When `eff_w` (effective regime weights) is passed, only groups with
+    positive effective weight contribute so 0%-weighted shadow signals
+    (fx_mr / gap_mr / oz_mom24) cannot dilute the confidence label.
+    """
+    if eff_w is not None:
+        scores = [g["score"] for g in groups
+                  if g.get("weight", 0) > 0 and eff_w.get(g["group"], 0.0) > 0]
+    else:
+        scores = [g["score"] for g in groups if g.get("weight", 0) > 0]
     if len(scores) < 2:
         return "low"
     same_sign = all(s >= 0 for s in scores) or all(s <= 0 for s in scores)
@@ -995,8 +1004,11 @@ def summarize_levels(current_21k, lang="en"):
     for r in rows[1:]:
         if len(r) <= max(col.values()) or r[col["timestamp_utc"]] < cutoff:
             continue
+        unit = r[col["unit"]]
+        if unit not in news_reader.VALID_LEVEL_UNITS:
+            continue
         try:
-            key = (r[col["unit"]], r[col["type"]], round(float(r[col["price"]])))
+            key = (unit, r[col["type"]], round(float(r[col["price"]])))
         except (ValueError, KeyError):
             continue
         counts[key] = counts.get(key, 0) + 1
@@ -1395,21 +1407,23 @@ def _ladder_points(col, rows):
     return pts
 
 
-def _zone(gauge):
+def _zone(gauge, ladder_up=None, ladder_down=None):
     """(side, rung_index) for the extreme rung the gauge has reached.
 
     Index (not the absolute rung value) keys the measured stats, so the
     buckets stay stable when the thresholds - and with them the rungs -
-    change over time. None = inside the FLAT band.
+    change over time. None = inside the neutral/FLAT band.
     """
-    if gauge >= LADDER_UP[0]:
-        return "up", max(i for i, r in enumerate(LADDER_UP) if r <= gauge)
-    if gauge <= LADDER_DOWN[0]:
-        return "down", max(i for i, r in enumerate(LADDER_DOWN) if r >= gauge)
+    up = ladder_up if ladder_up is not None else LADDER_UP
+    dn = ladder_down if ladder_down is not None else LADDER_DOWN
+    if gauge >= up[0]:
+        return "up", max(i for i, r in enumerate(up) if r <= gauge)
+    if gauge <= dn[0]:
+        return "down", max(i for i, r in enumerate(dn) if r >= gauge)
     return None
 
 
-def _gauge_move_stats(pts):
+def _gauge_move_stats(pts, ladder_up=None, ladder_down=None):
     """Gauge zone -> (avg next-day 21K move %, samples) from the own log.
 
     Zone = (side, rung index): the highest up-rung reached (or lowest
@@ -1427,7 +1441,7 @@ def _gauge_move_stats(pts):
         if not nxt:
             continue
         move = (nxt[1] - p) / p * 100.0
-        zone = _zone(g)
+        zone = _zone(g, ladder_up=ladder_up, ladder_down=ladder_down)
         if zone:
             buckets.setdefault(zone, []).append(move)
     return {z: (sum(v) / len(v), len(v)) for z, v in buckets.items()}
@@ -1638,8 +1652,8 @@ def detect_gauge_alarm(current_gauge, current_price, persist=True,
     dn_th = int(dn_th) if dn_th else DOWN_THRESHOLD
     if up_th < dn_th + 10:          # keep a real FLAT band (mirror module sanity)
         up_th, dn_th = UP_THRESHOLD, DOWN_THRESHOLD
-    ladder_up = _ladder(up_th, LADDER_OFFSETS)
-    ladder_down = _ladder(dn_th, tuple(-o for o in LADDER_OFFSETS))
+    ladder_up = _ladder(up_th, LADDER_OFFSETS, lo=30, hi=70)
+    ladder_down = _ladder(dn_th, tuple(-o for o in LADDER_OFFSETS), lo=30, hi=70)
     col, rows = _load_pred_rows()
     pts = _ladder_points(col, rows) if rows else []
     prev_g = pts[-1][1] if pts else None
@@ -1677,7 +1691,9 @@ def detect_gauge_alarm(current_gauge, current_price, persist=True,
     idx = (ladder_up.index(rung) if side == "up"
            else ladder_down.index(rung))
     est_pct, egp, src_n = _ladder_meaning(
-        side, idx, _gauge_move_stats(pts), current_price)
+        side, idx,
+        _gauge_move_stats(pts, ladder_up=ladder_up, ladder_down=ladder_down),
+        current_price)
     for r in (new_up if new_up else new_down):
         r_idx = (ladder_up.index(r) if side == "up"
                  else ladder_down.index(r))
@@ -1991,7 +2007,7 @@ def main():
     final_s = raw_s * spread_k * event_shrink
     direction = direction_call(final_s, tau)           # UP / DOWN / NEUTRAL
     pct = display_pct(final_s)                         # display-only, 30-70
-    conf = confidence_label(groups)
+    conf = confidence_label(groups, eff_w=eff_w)
 
     if args.dry_run:
         prev = None

@@ -23,7 +23,7 @@ DECIDES what, if anything, to change to improve accuracy:
   3. RAILS    - the runner validates everything and clamps:
                 weights per group (frozen at 0.0 for the shadow groups
                 oz_mom24/fx_mr/gap_mr; the calibrator itself stays frozen
-                until 120 independent days); ladder_confirm [0..6];
+                until 120 independent days); ladder_confirm [0.5..4.0] (+/-1.0/day);
                 milestone_pct [0.3..1.0]; up_threshold [55..70] /
                 down_threshold [30..45] with up >= down + 10 (legacy alarm
                 band); max 3 changes; nothing at all when graded calls < 15.
@@ -101,7 +101,8 @@ GROUP_BOUNDS = {
     "gap_mr": (0.04, 0.25),
 }
 W_MAX_MOVE = 0.02      # max weight drift per group per calibration (prevents whiplash)
-KNOB_RANGES = {"ladder_confirm": (0.0, 6.0), "milestone_pct": (0.3, 1.0)}
+KNOB_RANGES = {"ladder_confirm": (0.5, 4.0), "milestone_pct": (0.3, 1.0)}
+KNOB_MAX_STEP = {"ladder_confirm": 1.0}  # max daily move per knob
 THRESH_RANGES = {"up_threshold": (55.0, 70.0), "down_threshold": (30.0, 45.0)}
 MAX_CHANGES = 3
 MIN_GRADED_FOR_CHANGES = 15
@@ -151,9 +152,9 @@ SYS_PROMPT = (
     "independent days of graded rows accumulate (calibration_mode "
     "v14_frozen_until_120d) and then shifts at most +/-0.02 per group. Any "
     "LLM weight proposal is ignored by the runner.\n"
-    '- {"type": "knob", "name": "ladder_confirm", "value": x} in [0..6] - '
-    "anti-twitch confirm points: raise if alarms keep missing, lower only "
-    "if alarms earn trust.\n"
+    '- {"type": "knob", "name": "ladder_confirm", "value": x} in [0.5..4.0] - '
+    "anti-twitch confirm points (max +/-1.0/day): raise if alarms keep missing, "
+    "lower only if alarms earn trust.\n"
     '- {"type": "knob", "name": "milestone_pct", "value": x} in [0.3..1.0] '
     "- sell-window sensitivity above the day's average price.\n"
     '- {"type": "threshold", "name": "up_threshold"|"down_threshold", '
@@ -484,7 +485,7 @@ def _load_tuning():
         with open(TUNING_PATH, encoding="utf-8") as fh:
             data = json.load(fh)
         for k, v in (data.get("weights") or {}).items():
-            if k in weights and isinstance(v, (int, float)) and 0 < v <= 1:
+            if k in weights and isinstance(v, (int, float)) and 0 <= v <= 1:
                 weights[k] = float(v)
         for k, v in (data.get("knobs") or {}).items():
             if k in knobs and isinstance(v, (int, float)):
@@ -768,7 +769,12 @@ def validate_changes(decisions, digest, weights, knobs, thresholds, allow_llm_we
                     notes.append(f"dropped knob change: unknown {name!r}")
                     continue
                 lo, hi = KNOB_RANGES[name]
-                v = round(_clamp(float(c["value"]), lo, hi), 3)
+                v = _clamp(float(c["value"]), lo, hi)
+                step = KNOB_MAX_STEP.get(name)
+                if step is not None:
+                    v = _clamp(v, knobs[name] - step, knobs[name] + step)
+                    v = _clamp(v, lo, hi)
+                v = round(v, 3)
                 if abs(v - knobs[name]) < 1e-9:
                     # 62.0 -> 62 style no-ops must not pollute tuning_log.csv
                     notes.append(f"dropped no-op knob {name!r} "
@@ -1106,8 +1112,10 @@ def maybe_force_review(decisions):
     import, rollback) still applies.
     """
     forced = os.environ.get("FORCE_CODE_REVIEW", "").strip()
-    if not forced or not isinstance(decisions, dict):
+    if not forced:
         return decisions
+    if not isinstance(decisions, dict):
+        decisions = {}
     files = [f.strip() for f in forced.split(",")
              if f.strip() in PATCH_FILES]
     if not files:
@@ -1362,12 +1370,13 @@ def main():
         traceback.print_exc()
         applied, notes = [], ["apply step error - nothing changed"]
 
-    # 1b) optional code-patch phase (only if the agent requested it)
+    # 1b) optional code-patch phase (only if requested, or forced via env)
     patch_res = None
-    if decisions and not args.no_llm:
+    if not args.no_llm:
         try:
-            decisions = maybe_force_review(decisions)
-            patch_res = code_patch_section(decisions)
+            review_req = maybe_force_review(decisions)
+            if review_req:
+                patch_res = code_patch_section(review_req)
         except Exception:  # noqa: BLE001
             traceback.print_exc()
             patch_res = {"status": "error",
@@ -1386,6 +1395,8 @@ def main():
     if notes:
         en_text += "\n\nRunner notes: " + "; ".join(notes)
         ar_text += "\n\nملاحظات المنفذ: " + "; ".join(notes)
+    en_text = en_text[:3900]
+    ar_text = ar_text[:3900]
     print("\n" + "=" * 62 + "\n" + en_text + "\n" + "=" * 62)
 
     # 3) send through the project bot

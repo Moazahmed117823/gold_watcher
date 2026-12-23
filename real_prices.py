@@ -52,6 +52,8 @@ def main():
 
     if args.p21 is None:
         ap.error("--21k is required (or use --show)")
+    if args.p21 <= 0:
+        ap.error("--21k must be greater than 0")
 
     os.makedirs(DATA_DIR, exist_ok=True)
     new_file = not os.path.exists(CSV_PATH)

@@ -146,21 +146,28 @@ def _normalize(text):
     return (text or "").lower().replace(",", "").replace("'", "")
 
 
+LEVEL_UNIT_RANGES = {
+    "USD/ounce": (500, 20000), "EGP/gram": (500, 50000),
+    "USD/gram": (10, 700), "EGP/coin": (10000, 300000),
+}
+VALID_LEVEL_UNITS = frozenset(LEVEL_UNIT_RANGES)
+
+
 def verify_level(price, unit, body):
     """True only if the number literally appears in the article text.
 
     Accepts integer and one-decimal variants; commas are stripped on both
-    sides before matching. EGP/USD sanity ranges applied per unit.
+    sides before matching. EGP/USD sanity ranges applied per unit; unknown
+    or missing units are rejected outright so LLM-invented units cannot
+    pollute data/levels_history.csv.
     """
     try:
         price_f = float(price)
     except (TypeError, ValueError):
         return False
-    ranges = {
-        "USD/ounce": (500, 20000), "EGP/gram": (500, 50000),
-        "USD/gram": (10, 700), "EGP/coin": (10000, 300000),
-    }
-    lo, hi = ranges.get(unit or "", (0, 1e9))
+    if unit not in LEVEL_UNIT_RANGES:
+        return False
+    lo, hi = LEVEL_UNIT_RANGES[unit]
     if not (lo <= price_f <= hi):
         return False
     nb = _normalize(body)

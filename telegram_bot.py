@@ -311,17 +311,21 @@ def poll_once():
         "allowed_updates": json.dumps(["message", "callback_query"]),
     }).get("result", [])
     handled = 0
+    last_ok_id = None
     for u in updates:
         try:
             if handle_update(u, token):
                 handled += 1
-        except Exception as err:  # noqa: BLE001 - one bad update != stop all
-            print(f"  [bot] update {u.get('update_id')} failed: {err}",
+            last_ok_id = u["update_id"]
+        except Exception as err:  # noqa: BLE001 - retry failed update next run
+            print(f"  [bot] update {u.get('update_id')} failed: {err}; "
+                  "stopping batch so offset does not skip it",
                   file=sys.stderr)
-    if updates:  # confirm the batch so it is not reprocessed next hour
+            break
+    if last_ok_id is not None:  # confirm only updates that succeeded
         try:
             _api(token, "getUpdates", params={
-                "offset": updates[-1]["update_id"] + 1, "timeout": 0})
+                "offset": last_ok_id + 1, "timeout": 0})
         except Exception as err:  # noqa: BLE001
             print(f"  [bot] confirm call failed (harmless): {err}",
                   file=sys.stderr)

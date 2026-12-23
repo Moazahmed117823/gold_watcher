@@ -355,8 +355,8 @@ def main():
 
     prev_row = None if args.dry_run else read_last_row(CSV_PATH)
 
-        # 21K target-price alert: fire EVERY run where the 21K price is at/above
-    # the target level (not only on the moment of crossing).
+    # 21K target-price alert: fire only on an actual upward crossing
+    # (prev < target <= cur) so it does not spam every hour once above target.
     target_hit = None
     if target_21k > 0 and current.get("gold_21k_sell") is not None:
         cur = float(current["gold_21k_sell"])
@@ -365,9 +365,8 @@ def main():
             prev_val = None
         else:
             prev_val = float(prev_val)
-        if cur >= target_21k:
-            target_hit = {"old": prev_val, "new": cur,
-                          "dir": "UP" if (prev_val is None or cur >= prev_val) else "DOWN"}
+        if prev_val is not None and prev_val < target_21k <= cur:
+            target_hit = {"old": prev_val, "new": cur, "dir": "UP"}
           
     print("\n=== Egypt gold prices ===")
     print(f"  Time (Cairo) : {now_cairo}")
