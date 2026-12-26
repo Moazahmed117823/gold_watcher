@@ -1,5 +1,5 @@
 {
-  "updated_utc": "2026-12-23 13:45:00",
+  "updated_utc": "2026-12-26 00:55:37",
   "version": "14.1",
   "calibration_mode": "v14_frozen_until_120d",
   "weights": {
@@ -13,12 +13,12 @@
     "gap_mr": 0.0
   },
   "knobs": {
-    "ladder_confirm": 2.0,
+    "ladder_confirm": 3.0,
     "milestone_pct": 0.5
   },
   "thresholds": {
-    "up_threshold": 63,
+    "up_threshold": 65,
     "down_threshold": 35.0
   },
-  "last_change_reason": "v14.1 fix: reset ladder_confirm from 6.0 back to 2.0 (6.0 blocked instant crossings on the [30, 70] display gauge); capped range [0.5, 4.0] with +/-1.0/day step limit."
+  "last_change_reason": "Accuracy 56% (1555 graded). Alarm hit 45/141=32% – too many false alarms. Ladder_confirm is 2.0, too low for current volatility. Raising it to 3.0 should reduce over‑twitch. Up_threshold 63 is still low; tightening to 65 will improve precision."
 }
