@@ -4493,3 +4493,9 @@ timestamp_utc,price,unit,type,title
 2026-12-27 22:01:54,3625.0,USD/ounce,support,"Gold Hit a Record Near $5,600 in January and Has Fallen by A"
 2026-12-27 22:01:54,5630.0,EGP/gram,support,سعر الذهب اليوم في مصر مع ختام التعاملات.. عيار 21 يستقر عند
 2026-12-27 22:01:54,45040.0,EGP/coin,support,سعر الذهب اليوم في مصر مع ختام التعاملات.. عيار 21 يستقر عند
+2026-12-27 23:02:01,5600.0,USD/ounce,resistance,"Gold Hit a Record Near $5,600 in January and Has Fallen by A"
+2026-12-27 23:02:01,5518.0,USD/ounce,resistance,"Gold Hit a Record Near $5,600 in January and Has Fallen by A"
+2026-12-27 23:02:01,3625.0,USD/ounce,support,"Gold Hit a Record Near $5,600 in January and Has Fallen by A"
+2026-12-27 23:02:01,3753.0,EGP/gram,target,سعر الذهب عيار 14 اليوم الإثنين 28 ديسمبر يصل إلى 3753 جنيها
+2026-12-27 23:02:01,5630.0,EGP/gram,target,سعر الذهب عيار 14 اليوم الإثنين 28 ديسمبر يصل إلى 3753 جنيها
+2026-12-27 23:02:01,45040.0,EGP/coin,target,سعر الذهب عيار 14 اليوم الإثنين 28 ديسمبر يصل إلى 3753 جنيها
