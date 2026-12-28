@@ -1,5 +1,5 @@
 {
-  "updated_utc": "2026-12-27 00:22:54",
+  "updated_utc": "2026-12-28 00:35:57",
   "version": "14.1",
   "calibration_mode": "v14_frozen_until_120d",
   "weights": {
@@ -13,12 +13,12 @@
     "gap_mr": 0.0
   },
   "knobs": {
-    "ladder_confirm": 4.0,
+    "ladder_confirm": 3.5,
     "milestone_pct": 0.5
   },
   "thresholds": {
-    "up_threshold": 66,
+    "up_threshold": 68,
     "down_threshold": 35.0
   },
-  "last_change_reason": "Alarm hit 32% (45/141) indicates over‑twitch; ladder_confirm 3.0 is low for today’s volatility. Raising it to 4.0 should cut false alarms. Up_threshold 65 is still a bit permissive; tightening to 66 will improve precision."
+  "last_change_reason": "Accuracy 56%, direction 60%, alarm hit 32% (45/141). Ladder_confirm at 4.0 (max) and up_threshold 66. Lower ladder_confirm to 3.5 to increase alarm hits, tighten up_threshold to 68 to reduce false positives."
 }
