@@ -154,3 +154,4 @@ timestamp_utc,timestamp_cairo,kind,detail,est_pct,price,graded,actual_pct,verdic
 2026-12-31 00:02:17,2026-12-31 02:02:17,gauge,down:44,-0.50,5550,,,
 2026-12-31 03:01:55,2026-12-31 05:01:55,gauge,up:56,+0.50,5550,,,
 2026-12-31 04:02:47,2026-12-31 06:02:47,gauge,up:61,+0.90,5550,,,
+2026-12-31 09:01:53,2026-12-31 11:01:53,milestone,milestone,+0.63,5585,,,
