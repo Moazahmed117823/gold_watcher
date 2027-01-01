@@ -1,5 +1,5 @@
 {
-  "updated_utc": "2026-12-29 03:28:59",
+  "updated_utc": "2027-01-01 01:47:45",
   "version": "14.1",
   "calibration_mode": "v14_frozen_until_120d",
   "weights": {
@@ -17,8 +17,8 @@
     "milestone_pct": 0.5
   },
   "thresholds": {
-    "up_threshold": 68.0,
+    "up_threshold": 70,
     "down_threshold": 35.0
   },
-  "last_change_reason": "Accuracy 56%, direction 60%, alarm hit 45% (65/144). Current ladder_confirm 3.5 gives many false alarms. Raising to 4.0 (max) should reduce over‑twitch and improve precision."
+  "last_change_reason": "Accuracy 56% overall, 61% directional, alarm hit 44%. Ladder_confirm is at max 4.0, up_threshold 68.0. Alarm rate suggests tightening the legacy band to cut false positives."
 }
